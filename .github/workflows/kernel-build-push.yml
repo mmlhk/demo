@@ -64,17 +64,22 @@ jobs:
           curl -fL --retry 3 -o "${{ github.workspace }}/avbtool.py" "$url"
           python3 "${{ github.workspace }}/avbtool.py" version
 
-      - name: Repair stripped tree (stub missing Kconfig/Kbuild)
+      - name: Fetch kernel source + repair stripped tree (stub missing Kconfig/Kbuild)
         run: |
           set -euo pipefail
-          SRC_DIR="${{ github.workspace }}/work/kernel_build/ci_work/src" \
-          OUT_DIR="${{ github.workspace }}/work/kernel_build/ci_out" \
-          bash "$PIPE/repair_tree.sh" 2>&1 | tee repair_step.log
+          SRC_DIR="${{ github.workspace }}/work/kernel_build/ci_work/src"
+          if [ ! -d "$SRC_DIR/.git" ]; then
+            git clone --depth=1 --single-branch -b oppo/mt6765_r_11.1.4_a16 \
+              https://github.com/oppo-source/android_kernel_oppo_mt6765.git "$SRC_DIR"
+          fi
+          SRC_DIR="$SRC_DIR" OUT_DIR="${{ github.workspace }}/work/kernel_build/ci_out" \
+            bash "$PIPE/repair_tree.sh" 2>&1 | tee repair_step.log
 
       - name: Build kernel
         id: build
         env:
           SRC_URL: https://github.com/oppo-source/android_kernel_oppo_mt6765.git
+          SKIP_FETCH: '1'
           SRC_REF: oppo/mt6765_r_11.1.4_a16
           SRC_DIR: ${{ github.workspace }}/work/kernel_build/ci_work/src
           DEFCONFIG: 
