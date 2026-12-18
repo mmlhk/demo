@@ -255,17 +255,112 @@ else
   note "clang 路径不需要 inline 补丁（跳过）"
 fi
 
+
+# ---- 裁剪树自愈：按 make 的报错**精确**补空桩后重试（预补桩漏掉的情况兜底） ----
+MISSING_KCONFIG=""
+MISSING_TARGETS=""
+
+_kconfig_once() {   # $@ = make 目标
+  local tmp; tmp="$(mktemp)"
+  echo "+ make -C $SRC_DIR O=$OBJ_DIR ${MAKE_ARGS[*]} $*" | tee -a "$LOG"
+  if make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" "$@" >"$tmp" 2>&1; then
+    cat "$tmp" | tee -a "$LOG"; rm -f "$tmp"; return 0
+  fi
+  cat "$tmp" | tee -a "$LOG"
+  MISSING_KCONFIG="$(grep -oE "can.t open file \"[^\"]+\"" "$tmp" | sed -E "s/.*\"(.*)\"/\1/" | sort -u || true)"
+  rm -f "$tmp"
+  return 1
+}
+
+kconfig_with_repair() {
+  local tries=0 f fixed
+  while :; do
+    if _kconfig_once "$@"; then return 0; fi
+    if [[ -z "$MISSING_KCONFIG" ]]; then
+      echo "[FATAL] kconfig 失败且没有可自动修复的缺失文件（见 build.log 尾部）" | tee -a "$LOG" >&2
+      return 1
+    fi
+    tries=$((tries+1))
+    if [[ "$tries" -gt 40 ]]; then
+      echo "[FATAL] kconfig 补桩超过 40 轮" | tee -a "$LOG" >&2; return 1
+    fi
+    fixed=0
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      case "$f" in *'$'*) echo "[repair] SKIP(含变量) $f" | tee -a "$LOG"; continue ;; esac
+      if [[ -e "$SRC_DIR/$f" ]]; then
+        echo "[repair] 文件已存在仍报错，需人工处理: $f" | tee -a "$LOG"; continue
+      fi
+      mkdir -p "$SRC_DIR/$(dirname "$f")"
+      : > "$SRC_DIR/$f"
+      fixed=$((fixed+1))
+      echo "[repair] STUB-KCONFIG $f" | tee -a "$LOG"
+    done <<< "$MISSING_KCONFIG"
+    if [[ "$fixed" -eq 0 ]]; then
+      echo "[FATAL] kconfig 缺失项无法自动补桩" | tee -a "$LOG" >&2; return 1
+    fi
+  done
+}
+
+_build_once() {
+  local tmp; tmp="$(mktemp)"
+  echo "+ make -C $SRC_DIR -j$JOBS O=$OBJ_DIR ${MAKE_ARGS[*]} $TARGETS" | tee -a "$LOG"
+  # shellcheck disable=SC2086
+  if make -C "$SRC_DIR" -j"$JOBS" O="$OBJ_DIR" "${MAKE_ARGS[@]}" $TARGETS >"$tmp" 2>&1; then
+    cat "$tmp" | tee -a "$LOG"; rm -f "$tmp"; return 0
+  fi
+  cat "$tmp" | tee -a "$LOG"
+  MISSING_TARGETS="$(grep -oE "No rule to make target '[^']+'" "$tmp" | sed -E "s/.*'(.*)'/\1/" | sort -u || true)"
+  rm -f "$tmp"
+  return 1
+}
+
+build_with_repair() {
+  local tries=0 f d fixed
+  while :; do
+    if _build_once; then return 0; fi
+    if [[ -z "$MISSING_TARGETS" ]]; then
+      echo "[FATAL] 编译失败且没有可自动修复的缺失目标（见 build.log 尾部）" | tee -a "$LOG" >&2
+      return 1
+    fi
+    tries=$((tries+1))
+    if [[ "$tries" -gt 25 ]]; then
+      echo "[FATAL] kbuild 补桩超过 25 轮" | tee -a "$LOG" >&2; return 1
+    fi
+    fixed=0
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      f="${f#"$OBJ_DIR"/}"; f="${f#./}"
+      case "$f" in *'$'*|*'..'*|/*) echo "[repair] SKIP $f" | tee -a "$LOG"; continue ;; esac
+      case "$f" in
+        *.o) d="$(dirname "$f")" ;;
+        *)   d="${f%/}" ;;
+      esac
+      [[ -n "$d" && "$d" != "." ]] || continue
+      if [[ -e "$SRC_DIR/$d/Makefile" || -e "$SRC_DIR/$d/Kbuild" ]]; then
+        echo "[repair] 目标缺失但 $d 已有 Makefile，需人工处理: $f" | tee -a "$LOG"; continue
+      fi
+      mkdir -p "$SRC_DIR/$d"; : > "$SRC_DIR/$d/Makefile"
+      fixed=$((fixed+1))
+      echo "[repair] STUB-MAKEFILE $d/Makefile" | tee -a "$LOG"
+    done <<< "$MISSING_TARGETS"
+    if [[ "$fixed" -eq 0 ]]; then
+      echo "[FATAL] 缺失目标无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
+    fi
+  done
+}
+
 # ------------------------------ 4. config ------------------------------------
 mkdir -p "$OBJ_DIR"
 if [[ "$CONFIG_BASE" == "stock" ]]; then
   [[ -f "$STOCK_CONFIG" ]] || { echo "CONFIG_BASE=stock 但找不到 $STOCK_CONFIG" >&2; exit 2; }
   note "config 基线 = 原厂 config（$STOCK_CONFIG）"
   cp "$STOCK_CONFIG" "$OBJ_DIR/.config"
-  run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" olddefconfig
+  kconfig_with_repair olddefconfig
 elif [[ "$CONFIG_BASE" == "defconfig" ]]; then
   [[ -n "$DEFCONFIG" ]] || { echo "CONFIG_BASE=defconfig 时必须给 DEFCONFIG" >&2; exit 2; }
   note "config 基线 = make $DEFCONFIG"
-  run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" "$DEFCONFIG"
+  kconfig_with_repair "$DEFCONFIG"
 else
   echo "CONFIG_BASE 只能是 defconfig / stock" >&2; exit 2
 fi
@@ -276,7 +371,7 @@ else
   note "没有 merge_config.sh，直接把 fragment 追加到 .config"
   cat "$FRAGMENT" >> "$OBJ_DIR/.config"
 fi
-run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" olddefconfig
+kconfig_with_repair olddefconfig
 
 # --- config 硬校验：缺任何一项都别往下编 ---
 check_cfg() {
@@ -304,7 +399,7 @@ fi
 # ------------------------------ 5. 编译 --------------------------------------
 note "=== make -j$JOBS $TARGETS ==="
 # shellcheck disable=SC2086
-run make -C "$SRC_DIR" -j"$JOBS" O="$OBJ_DIR" "${MAKE_ARGS[@]}" $TARGETS
+build_with_repair
 
 IMG="$OBJ_DIR/arch/arm64/boot/Image"
 VMLINUX="$OBJ_DIR/vmlinux"
