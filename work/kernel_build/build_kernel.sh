@@ -261,6 +261,37 @@ MISSING_KCONFIG=""
 MISSING_TARGETS=""
 MISSING_HEADERS=""
 
+# ---- 捐赠树：公开树被裁掉的 vendor/oplus 私有件，从同 SoC 的兄弟树拉真实文件 ----
+# 实测：realme-mediatek-dev/android_kernel_realme_mt6765@android-11.0 有
+#   include/linux/uifirst/uifirst_sched_mutex.h
+#   drivers/soc/oplus/system/oppo_phoenix/oppo_phoenix.h
+# 而 oppo 树（4.19.127）在任何分支上都没有这两类文件。
+DONOR_REPOS="${DONOR_REPOS:-realme-mediatek-dev/android_kernel_realme_mt6765@android-11.0,oppo-source/android_kernel_oppo_mt6765@oppo/mt6765_s_12.1.1}"
+
+# donor_fetch <相对路径>：成功则写入 $SRC_DIR/<命中路径> 并 echo "<命中路径> <- <url>"
+donor_fetch() {
+  local rel="$1" spec repo ref cand url tmp
+  local -a specs
+  tmp="$(mktemp)"
+  IFS=',' read -ra specs <<< "$DONOR_REPOS"
+  for spec in "${specs[@]}"; do
+    [[ -n "$spec" ]] || continue
+    repo="${spec%@*}"; ref="${spec#*@}"
+    for cand in "$rel" "include/$rel"; do
+      url="https://raw.githubusercontent.com/$repo/$ref/$cand"
+      if curl -fsSL --retry 2 -m 30 -o "$tmp" "$url" 2>/dev/null && [[ -s "$tmp" ]]; then
+        if ! mkdir -p "$SRC_DIR/$(dirname "$cand")" 2>>"$LOG"; then rm -f "$tmp"; return 1; fi
+        if ! cp "$tmp" "$SRC_DIR/$cand" 2>>"$LOG"; then rm -f "$tmp"; return 1; fi
+        rm -f "$tmp"
+        echo "$cand <- $url"
+        return 0
+      fi
+    done
+  done
+  rm -f "$tmp"
+  return 1
+}
+
 _kconfig_once() {   # $@ = make 目标
   local tmp; tmp="$(mktemp)"
   echo "+ make -C $SRC_DIR O=$OBJ_DIR ${MAKE_ARGS[*]} $*" | tee -a "$LOG"
@@ -324,7 +355,7 @@ _build_once() {
 }
 
 build_with_repair() {
-  local tries=0 f d fixed
+  local tries=0 f d fixed h clean base ext got
   while :; do
     if _build_once; then return 0; fi
     if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" ]]; then
@@ -338,32 +369,56 @@ build_with_repair() {
     REPAIR_APPEND=1 REPAIR_REASON="kbuild retry #$tries" SRC_DIR="$SRC_DIR" OUT_DIR="$OUT_DIR" \
       bash "$SCRIPT_DIR/repair_tree.sh" >>"$LOG" 2>&1 || true
     fixed=0
+    # ---- 缺失目标：先拉捐赠树真实源文件/Makefile，拉不到才建空桩 ----
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
       f="${f#"$OBJ_DIR"/}"; f="${f#./}"
       case "$f" in *'$'*|*'..'*|/*) echo "[repair] SKIP $f" | tee -a "$LOG"; continue ;; esac
       case "$f" in
-        *.o) d="$(dirname "$f")" ;;
-        *)   d="${f%/}" ;;
+        *.o) d="$(dirname "$f")"; base="${f%.o}" ;;
+        *)   d="${f%/}"; base="" ;;
       esac
       [[ -n "$d" && "$d" != "." ]] || continue
-      if [[ -e "$SRC_DIR/$d/Makefile" || -e "$SRC_DIR/$d/Kbuild" ]]; then
-        echo "[repair] 目标缺失但 $d 已有 Makefile，需人工处理: $f" | tee -a "$LOG"; continue
+      got=""
+      if [[ -n "$base" ]]; then
+        for ext in c S; do
+          if got="$(donor_fetch "$base.$ext")"; then
+            echo "[repair] DONOR-SRC $got" | tee -a "$LOG"
+            fixed=$((fixed+1))
+            break
+          fi
+        done
       fi
-      if ! mkdir -p "$SRC_DIR/$d" 2>>"$LOG"; then
-        echo "[repair] MKDIR-FAIL $d（路径上有非目录/悬空链接）" | tee -a "$LOG"; continue
+      if [[ ! -e "$SRC_DIR/$d/Makefile" && ! -e "$SRC_DIR/$d/Kbuild" ]]; then
+        if got="$(donor_fetch "$d/Makefile")"; then
+          echo "[repair] DONOR-MAKEFILE $got" | tee -a "$LOG"
+          fixed=$((fixed+1))
+        else
+          if ! mkdir -p "$SRC_DIR/$d" 2>>"$LOG"; then
+            echo "[repair] MKDIR-FAIL $d（路径上有非目录/悬空链接）" | tee -a "$LOG"; continue
+          fi
+          : > "$SRC_DIR/$d/Makefile" 2>>"$LOG" || { echo "[repair] CREATE-FAIL $d/Makefile" | tee -a "$LOG"; continue; }
+          fixed=$((fixed+1))
+          echo "[repair] STUB-MAKEFILE $d/Makefile" | tee -a "$LOG"
+        fi
+      elif [[ -z "$got" ]]; then
+        echo "[repair] 目标缺失但 $d 已有 Makefile，需人工处理: $f" | tee -a "$LOG"
       fi
-      : > "$SRC_DIR/$d/Makefile" 2>>"$LOG" || { echo "[repair] CREATE-FAIL $d/Makefile" | tee -a "$LOG"; continue; }
-      fixed=$((fixed+1))
-      echo "[repair] STUB-MAKEFILE $d/Makefile" | tee -a "$LOG"
     done <<< "$MISSING_TARGETS"
-    # --- 缺头文件：被裁掉的 vendor/oplus 头 → 建空头文件（只补树里确实不存在的） ---
-    local h
+    # ---- 缺头文件：先拉捐赠树真实头文件，拉不到才建空头文件 ----
     while IFS= read -r h; do
       [[ -n "$h" ]] || continue
       case "$h" in /*|*'$'*) echo "[repair] SKIP header $h" | tee -a "$LOG"; continue ;; esac
       if find "$SRC_DIR" -path "*/$h" -print -quit 2>/dev/null | grep -q .; then
         echo "[repair] 头文件在树里已存在仍报错，需人工处理: $h" | tee -a "$LOG"; continue
+      fi
+      clean="$h"
+      while [[ "$clean" == ../* ]]; do clean="${clean#../}"; done
+      clean="${clean#./}"
+      if got="$(donor_fetch "$clean")"; then
+        echo "[repair] DONOR-HEADER $got" | tee -a "$LOG"
+        fixed=$((fixed+1))
+        continue
       fi
       if ! mkdir -p "$SRC_DIR/include/$(dirname "$h")" 2>>"$LOG"; then
         echo "[repair] MKDIR-FAIL include/$(dirname "$h")" | tee -a "$LOG"; continue
@@ -372,7 +427,7 @@ build_with_repair() {
         echo "[repair] CREATE-FAIL include/$h" | tee -a "$LOG"; continue
       fi
       fixed=$((fixed+1))
-      echo "[repair] STUB-HEADER include/$h" | tee -a "$LOG"
+      echo "[repair] STUB-HEADER include/$h（捐赠树也没有 → 空桩）" | tee -a "$LOG"
     done <<< "$MISSING_HEADERS"
     if [[ "$fixed" -eq 0 ]]; then
       echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
