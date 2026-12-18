@@ -64,6 +64,13 @@ jobs:
           curl -fL --retry 3 -o "${{ github.workspace }}/avbtool.py" "$url"
           python3 "${{ github.workspace }}/avbtool.py" version
 
+      - name: Repair stripped tree (stub missing Kconfig/Kbuild)
+        run: |
+          set -euo pipefail
+          SRC_DIR="${{ github.workspace }}/work/kernel_build/ci_work/src" \
+          OUT_DIR="${{ github.workspace }}/work/kernel_build/ci_out" \
+          bash "$PIPE/repair_tree.sh" 2>&1 | tee repair_step.log
+
       - name: Build kernel
         id: build
         env:
@@ -134,11 +141,12 @@ jobs:
           mkdir -p dist
           for n in kernel.bin Image boot.img config build.log summary.txt verify.txt \
                    repack.log boot_info.txt boot_check.txt boot_manifest.json \
-                   selinux_syms.txt gcc_inline_fix.txt; do
+                   selinux_syms.txt gcc_inline_fix.txt repair.txt; do
             f="$OUT/$n"
             [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
           done
           [ -s build_step.log ] && cp build_step.log dist/ && echo "collected build_step.log"
+          [ -s repair_step.log ] && cp repair_step.log dist/ && echo "collected repair_step.log"
           {
             echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"
