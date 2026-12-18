@@ -284,6 +284,8 @@ kconfig_with_repair() {
     if [[ "$tries" -gt 40 ]]; then
       echo "[FATAL] kconfig 补桩超过 40 轮" | tee -a "$LOG" >&2; return 1
     fi
+    REPAIR_APPEND=1 REPAIR_REASON="kconfig retry #$tries" SRC_DIR="$SRC_DIR" OUT_DIR="$OUT_DIR" \
+      bash "$SCRIPT_DIR/repair_tree.sh" >>"$LOG" 2>&1 || true
     fixed=0
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
@@ -291,8 +293,10 @@ kconfig_with_repair() {
       if [[ -e "$SRC_DIR/$f" ]]; then
         echo "[repair] 文件已存在仍报错，需人工处理: $f" | tee -a "$LOG"; continue
       fi
-      mkdir -p "$SRC_DIR/$(dirname "$f")"
-      : > "$SRC_DIR/$f"
+      if ! mkdir -p "$SRC_DIR/$(dirname "$f")" 2>>"$LOG"; then
+        echo "[repair] MKDIR-FAIL $(dirname "$f")（路径上有非目录/悬空链接）" | tee -a "$LOG"; continue
+      fi
+      : > "$SRC_DIR/$f" 2>>"$LOG" || { echo "[repair] CREATE-FAIL $f" | tee -a "$LOG"; continue; }
       fixed=$((fixed+1))
       echo "[repair] STUB-KCONFIG $f" | tee -a "$LOG"
     done <<< "$MISSING_KCONFIG"
@@ -327,6 +331,8 @@ build_with_repair() {
     if [[ "$tries" -gt 25 ]]; then
       echo "[FATAL] kbuild 补桩超过 25 轮" | tee -a "$LOG" >&2; return 1
     fi
+    REPAIR_APPEND=1 REPAIR_REASON="kbuild retry #$tries" SRC_DIR="$SRC_DIR" OUT_DIR="$OUT_DIR" \
+      bash "$SCRIPT_DIR/repair_tree.sh" >>"$LOG" 2>&1 || true
     fixed=0
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
@@ -340,7 +346,10 @@ build_with_repair() {
       if [[ -e "$SRC_DIR/$d/Makefile" || -e "$SRC_DIR/$d/Kbuild" ]]; then
         echo "[repair] 目标缺失但 $d 已有 Makefile，需人工处理: $f" | tee -a "$LOG"; continue
       fi
-      mkdir -p "$SRC_DIR/$d"; : > "$SRC_DIR/$d/Makefile"
+      if ! mkdir -p "$SRC_DIR/$d" 2>>"$LOG"; then
+        echo "[repair] MKDIR-FAIL $d（路径上有非目录/悬空链接）" | tee -a "$LOG"; continue
+      fi
+      : > "$SRC_DIR/$d/Makefile" 2>>"$LOG" || { echo "[repair] CREATE-FAIL $d/Makefile" | tee -a "$LOG"; continue; }
       fixed=$((fixed+1))
       echo "[repair] STUB-MAKEFILE $d/Makefile" | tee -a "$LOG"
     done <<< "$MISSING_TARGETS"

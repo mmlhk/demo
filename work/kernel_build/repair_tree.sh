@@ -22,16 +22,59 @@ SRC_DIR="${SRC_DIR:?必须给 SRC_DIR}"
 OUT_DIR="${OUT_DIR:-$SRC_DIR}"
 REPORT="${OUT_DIR}/repair.txt"
 mkdir -p "$OUT_DIR"
-: > "$REPORT"
+if [ "${REPAIR_APPEND:-0}" = "1" ] && [ -f "$REPORT" ]; then
+  echo "[repair] ---- 再次扫描（${REPAIR_REASON:-retry}） ----" >> "$REPORT"
+else
+  : > "$REPORT"
+fi
 
 note() { echo "[repair] $*" | tee -a "$REPORT"; }
 
 cd "$SRC_DIR" || { note "SRC_DIR 不存在: $SRC_DIR"; exit 2; }
+ROOT="$(pwd)"
 note "tree=$SRC_DIR"
 
 created_kconfig=0
 created_makefile=0
 skipped=0
+
+
+# ---------- 0) 悬空符号链接：目标被厂商裁掉 → 在**目标位置**建真实目录/空文件 ----------
+# 例：block/foreground_io_opt -> ../../vendor/oplus/kernel/oplus_performance/foreground_io_opt
+#     目标不存在 → kconfig 报 can't open file "block/foreground_io_opt/Kconfig"
+materialized=0
+while IFS= read -r link; do
+  [ -n "$link" ] || continue
+  tgt="$(readlink "$link" 2>/dev/null || true)"
+  [ -n "$tgt" ] || continue
+  case "$tgt" in
+    /*) abs="$tgt" ;;
+    *)  abs="$(dirname "$link")/$tgt" ;;
+  esac
+  abs="$(python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$abs")"
+  case "$abs" in
+    "$ROOT"/*) : ;;
+    *) echo "SKIP-OUTSIDE $link -> $tgt （目标在源码树之外，不动）" >> "$REPORT"; continue ;;
+  esac
+  rel="${abs#"$ROOT"/}"
+  [ -e "$rel" ] && continue
+  abs="$rel"
+  base="$(basename "$abs")"
+  case "$base" in
+    *.*)  # 看起来是文件（.h/.c/.S/.dts/.txt ...）→ 建空文件
+      mkdir -p "$(dirname "$abs")" 2>/dev/null || { echo "MKDIR-FAIL $(dirname "$abs")" >> "$REPORT"; continue; }
+      : > "$abs"
+      echo "STUB-FILE $abs   (dangling symlink $link -> $tgt)" >> "$REPORT"
+      ;;
+    *)    # 看起来是目录 → 建目录 + 空 Kconfig/Makefile（kconfig/kbuild 都接受空文件）
+      mkdir -p "$abs" 2>/dev/null || { echo "MKDIR-FAIL $abs" >> "$REPORT"; continue; }
+      [ -e "$abs/Kconfig" ] || : > "$abs/Kconfig"
+      [ -e "$abs/Makefile" ] || : > "$abs/Makefile"
+      echo "STUB-DIR $abs   (dangling symlink $link -> $tgt)" >> "$REPORT"
+      ;;
+  esac
+  materialized=$((materialized+1))
+done < <(find . -type l ! -exec test -e {} \; -print 2>/dev/null | sort)
 
 # ---------- 1) Kconfig source 引用（相对 srctree） ----------
 while IFS= read -r raw; do
@@ -51,8 +94,10 @@ while IFS= read -r raw; do
       skipped=$((skipped+1)); echo "SKIP $target" >> "$REPORT"; continue ;;
   esac
   if [ ! -e "$target" ]; then
-    mkdir -p "$(dirname "$target")"
-    : > "$target"
+    if ! mkdir -p "$(dirname "$target")" 2>/dev/null; then
+      echo "MKDIR-FAIL $(dirname "$target")  (for $target)" >> "$REPORT"; continue
+    fi
+    : > "$target" 2>/dev/null || { echo "CREATE-FAIL $target" >> "$REPORT"; continue; }
     created_kconfig=$((created_kconfig+1))
     echo "STUB-KCONFIG $target" >> "$REPORT"
   fi
@@ -75,8 +120,10 @@ while IFS= read -r mf; do
     if [ "$mdir" = "." ]; then tgt="$d"; else tgt="$mdir/$d"; fi
     tgt="$(printf '%s' "$tgt" | sed 's|/\./|/|g; s|//|/|g; s|^\./||')"
     if [ ! -e "$tgt/Makefile" ] && [ ! -e "$tgt/Kbuild" ]; then
-      mkdir -p "$tgt"
-      : > "$tgt/Makefile"
+      if ! mkdir -p "$tgt" 2>/dev/null; then
+        echo "MKDIR-FAIL $tgt  (from $mf)" >> "$REPORT"; continue
+      fi
+      : > "$tgt/Makefile" 2>/dev/null || { echo "CREATE-FAIL $tgt/Makefile" >> "$REPORT"; continue; }
       created_makefile=$((created_makefile+1))
       echo "STUB-MAKEFILE $tgt/Makefile   (from $mf)" >> "$REPORT"
     fi
@@ -84,5 +131,5 @@ while IFS= read -r mf; do
            | sed 's/#.*$//' | tr ' \t' '\n\n' | grep -E '(/$|\.o$)' | sort -u)
 done < <(find . \( -name Makefile -o -name Kbuild \) -type f 2>/dev/null | sort)
 
-note "stub kconfig=$created_kconfig  stub makefile=$created_makefile  skipped=$skipped"
+note "dangling-symlink materialized=$materialized  stub kconfig=$created_kconfig  stub makefile=$created_makefile  skipped=$skipped"
 exit 0
