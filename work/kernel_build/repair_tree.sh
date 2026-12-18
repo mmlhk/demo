@@ -39,41 +39,54 @@ created_makefile=0
 skipped=0
 
 
-# ---------- 0) 悬空符号链接：目标被厂商裁掉 → 在**目标位置**建真实目录/空文件 ----------
-# 例：block/foreground_io_opt -> ../../vendor/oplus/kernel/oplus_performance/foreground_io_opt
-#     目标不存在 → kconfig 报 can't open file "block/foreground_io_opt/Kconfig"
+# ---------- 0) 悬空符号链接：目标被厂商裁掉 → 在树内建桩并把链接重新指向它 ----------
+# oppo 树的约定是 kernel/ 与 vendor/ 平级，而本仓库把 kernel 放在仓库根，
+# 于是 block/foreground_io_opt -> ../../vendor/oplus/... 这类链接全部"逃出"源码树且悬空。
+# 做法：把逃出根的 ../ 前缀剥掉 → 目标落回树内 $ROOT/vendor/... ；按**链接名**判断目录/文件；
+#       建好桩后把链接重新指向树内目标（保持"多个链接 → 同一个目标"的语义）。
 materialized=0
+repointed=0
 while IFS= read -r link; do
   [ -n "$link" ] || continue
   tgt="$(readlink "$link" 2>/dev/null || true)"
   [ -n "$tgt" ] || continue
-  case "$tgt" in
-    /*) abs="$tgt" ;;
-    *)  abs="$(dirname "$link")/$tgt" ;;
-  esac
-  abs="$(python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$abs")"
-  case "$abs" in
-    "$ROOT"/*) : ;;
-    *) echo "SKIP-OUTSIDE $link -> $tgt （目标在源码树之外，不动）" >> "$REPORT"; continue ;;
-  esac
-  rel="${abs#"$ROOT"/}"
-  [ -e "$rel" ] && continue
-  abs="$rel"
-  base="$(basename "$abs")"
-  case "$base" in
-    *.*)  # 看起来是文件（.h/.c/.S/.dts/.txt ...）→ 建空文件
-      mkdir -p "$(dirname "$abs")" 2>/dev/null || { echo "MKDIR-FAIL $(dirname "$abs")" >> "$REPORT"; continue; }
-      : > "$abs"
-      echo "STUB-FILE $abs   (dangling symlink $link -> $tgt)" >> "$REPORT"
-      ;;
-    *)    # 看起来是目录 → 建目录 + 空 Kconfig/Makefile（kconfig/kbuild 都接受空文件）
-      mkdir -p "$abs" 2>/dev/null || { echo "MKDIR-FAIL $abs" >> "$REPORT"; continue; }
-      [ -e "$abs/Kconfig" ] || : > "$abs/Kconfig"
-      [ -e "$abs/Makefile" ] || : > "$abs/Makefile"
-      echo "STUB-DIR $abs   (dangling symlink $link -> $tgt)" >> "$REPORT"
-      ;;
-  esac
-  materialized=$((materialized+1))
+  rel="$(python3 -c 'import os,sys; d=os.path.dirname(os.path.abspath(sys.argv[1])); print(os.path.relpath(os.path.normpath(os.path.join(d,sys.argv[2])), os.path.normpath(sys.argv[3])))' "$link" "$tgt" "$ROOT")"
+  rest="$rel"
+  while [[ "$rest" == ../* ]]; do rest="${rest#../}"; done
+  if [[ -z "$rest" || "$rest" == ".." || "$rest" == /* ]]; then
+    echo "SKIP-UNMAPPABLE $link -> $tgt" >> "$REPORT"; continue
+  fi
+  dest="$ROOT/$rest"
+  if [ ! -e "$dest" ]; then
+    base="$(basename "$link")"
+    case "$base" in
+      *.*)
+        if ! mkdir -p "$(dirname "$dest")" 2>/dev/null; then
+          echo "MKDIR-FAIL $(dirname "$rest")  (for $link)" >> "$REPORT"; continue
+        fi
+        if ! : > "$dest" 2>/dev/null; then echo "CREATE-FAIL $rest" >> "$REPORT"; continue; fi
+        echo "STUB-FILE $rest   (for dangling symlink $link -> $tgt)" >> "$REPORT"
+        ;;
+      *)
+        if ! mkdir -p "$dest" 2>/dev/null; then
+          echo "MKDIR-FAIL $rest  (for $link)" >> "$REPORT"; continue
+        fi
+        [ -e "$dest/Kconfig" ] || : > "$dest/Kconfig"
+        [ -e "$dest/Makefile" ] || : > "$dest/Makefile"
+        echo "STUB-DIR $rest   (for dangling symlink $link -> $tgt)" >> "$REPORT"
+        ;;
+    esac
+    materialized=$((materialized+1))
+  fi
+  newrel="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(os.path.abspath(sys.argv[2]))))' "$dest" "$link")"
+  if [ "$newrel" != "$tgt" ]; then
+    if ln -sfn "$newrel" "$link" 2>/dev/null; then
+      repointed=$((repointed+1))
+      echo "REPOINT $link -> $newrel" >> "$REPORT"
+    else
+      echo "REPOINT-FAIL $link" >> "$REPORT"
+    fi
+  fi
 done < <(find . -type l ! -exec test -e {} \; -print 2>/dev/null | sort)
 
 # ---------- 1) Kconfig source 引用（相对 srctree） ----------
@@ -131,5 +144,5 @@ while IFS= read -r mf; do
            | sed 's/#.*$//' | tr ' \t' '\n\n' | grep -E '(/$|\.o$)' | sort -u)
 done < <(find . \( -name Makefile -o -name Kbuild \) -type f 2>/dev/null | sort)
 
-note "dangling-symlink materialized=$materialized  stub kconfig=$created_kconfig  stub makefile=$created_makefile  skipped=$skipped"
+note "dangling-symlink: stub=$materialized repointed=$repointed  stub kconfig=$created_kconfig  stub makefile=$created_makefile  skipped=$skipped"
 exit 0
