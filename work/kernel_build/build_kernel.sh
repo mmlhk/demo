@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# build_kernel.sh — K10 / MT6765 (k62v1_64_bsp, Linux 4.19.127 aarch64) 内核编译
+#
+# 参数化：源码仓库 / 分支 / defconfig / 交叉工具链 / config 基线 / 输出目录。
+# 优先 Android clang 11（r383902，与原厂编译器完全一致）；GCC 路径自带
+# GCC10+ / GCC13 兼容补丁（dtc yylloc -fcommon、裸 inline → static inline）。
+#
+# 硬性约定（前序会话教训）：
+#   * 全程 set -euo pipefail；日志用 `cmd 2>&1 | tee -a` 且 pipefail 保证退出码不被 tee 吞掉
+#   * 不 push 任何远端、不碰设备、不动工作区其它目录
+#   * 产物：out/{Image,kernel.bin,config,build.log,summary.txt,verify.txt}
+#
+# 用法：
+#   SRC_URL=https://github.com/<org>/<mt6765-kernel>.git SRC_REF=main \
+#   DEFCONFIG=k62v1_64_bsp_defconfig TOOLCHAIN=clang11 ./build_kernel.sh
+#
+#   CONFIG_BASE=stock  → 以从原厂 Image 里抠出来的 stock_config_from_image 为基线
+#                        （强烈推荐：只改 SELinux 几项，vendor 模块 CRC/vermagic 风险最小）
+#   CONFIG_BASE=defconfig（默认）→ make $DEFCONFIG 之后再 merge fragment
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ------------------------------- 参数 ---------------------------------------
+SRC_URL="${SRC_URL:-}"
+SRC_REF="${SRC_REF:-master}"
+SRC_DIR="${SRC_DIR:-$SCRIPT_DIR/src}"
+DEFCONFIG="${DEFCONFIG:-}"
+CONFIG_BASE="${CONFIG_BASE:-defconfig}"          # defconfig | stock
+STOCK_CONFIG="${STOCK_CONFIG:-$SCRIPT_DIR/stock_config_from_image}"
+FRAGMENT="${FRAGMENT:-$SCRIPT_DIR/selinux_permissive.fragment}"
+TOOLCHAIN="${TOOLCHAIN:-clang11}"                # clang11 | gcc
+CLANG_URL="${CLANG_URL:-https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86}"
+CLANG_REF="${CLANG_REF:-android-11.0.0_r1}"
+CLANG_SUBDIR="${CLANG_SUBDIR:-clang-r383902}"
+CLANG_DIR="${CLANG_DIR:-$SCRIPT_DIR/toolchain/clang}"
+CLANG_ARCHIVE_URL="${CLANG_ARCHIVE_URL:-}"        # 默认按 CLANG_URL/REF/SUBDIR 拼 Gitiles 归档
+CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/out}"
+OBJ_DIR="${OBJ_DIR:-$OUT_DIR/obj}"
+TARGETS="${TARGETS:-Image vmlinux}"
+SKIP_FETCH="${SKIP_FETCH:-0}"
+GCC_INLINE_FIX="${GCC_INLINE_FIX:-1}"            # 1 | dry | 0（仅 GCC 路径）
+DTC_FCOMMON="${DTC_FCOMMON:-auto}"               # auto | 1 | 0
+ALLOW_TOOLCHAIN_FALLBACK="${ALLOW_TOOLCHAIN_FALLBACK:-0}"
+VERIFY_STRICT="${VERIFY_STRICT:-1}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --*)
+      key="${1#--}"; key="$(echo "$key" | tr 'a-z-' 'A-Z_')"
+      [[ $# -ge 2 ]] || { echo "missing value for $1" >&2; exit 2; }
+      export "$key=$2"; shift 2 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+# 全部转成绝对路径（后面用 make -C $SRC_DIR O=$OBJ_DIR，相对路径会错位）
+mkdir -p "$OUT_DIR"; OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+mkdir -p "$OBJ_DIR"; OBJ_DIR="$(cd "$OBJ_DIR" && pwd)"
+mkdir -p "$(dirname "$SRC_DIR")"
+SRC_DIR="$(cd "$(dirname "$SRC_DIR")" && pwd)/$(basename "$SRC_DIR")"
+LOG="$OUT_DIR/build.log"
+: > "$LOG"
+
+# 硬约束：只允许写 work/kernel_build/（本脚本所在目录）及其子目录。
+# 防止有人在本工作区根直接跑脚本，把 build.log 写进 TWRP 产物的 out/ 里。
+guard_writable() {
+  local p="$1" label="$2" bad b
+  for bad in "$SCRIPT_DIR/../../out" "$SCRIPT_DIR/../../tools" \
+             "$SCRIPT_DIR/../../dump" "$SCRIPT_DIR/../../base" \
+             "$SCRIPT_DIR/../../report" "$SCRIPT_DIR/../stock" \
+             "$SCRIPT_DIR/../ci_prebuilt" "$SCRIPT_DIR/../ref"; do
+    b="$(cd "$bad" 2>/dev/null && pwd || echo "$bad")"
+    if [[ "$p" == "$b" ]]; then
+      echo "[FATAL] $label=$p 指向受保护目录（只允许写 $SCRIPT_DIR 下）" >&2
+      exit 2
+    fi
+  done
+}
+guard_writable "$OUT_DIR" OUT_DIR
+guard_writable "$SRC_DIR" SRC_DIR
+guard_writable "$CLANG_DIR" CLANG_DIR
+
+# run：日志 + 保留退出码（pipefail 已开，tee 不会吞失败）
+run() {
+  echo "+ $*" | tee -a "$LOG"
+  "$@" 2>&1 | tee -a "$LOG"
+}
+note() { echo "[note] $*" | tee -a "$LOG"; }
+
+note "=== build_kernel.sh start $(date -u +%FT%TZ) ==="
+note "host: $(uname -srm)  jobs=$JOBS  toolchain=$TOOLCHAIN  config_base=$CONFIG_BASE"
+note "src=$SRC_URL@$SRC_REF dir=$SRC_DIR"
+note "out=$OUT_DIR obj=$OBJ_DIR targets=$TARGETS"
+df -h . | tail -1 | tee -a "$LOG" || true
+free -m | head -2 | tee -a "$LOG" || true
+
+# ------------------------------ 1. 源码 --------------------------------------
+if [[ "$SKIP_FETCH" != "1" ]]; then
+  [[ -n "$SRC_URL" ]] || { echo "SRC_URL 未设置（或用 SKIP_FETCH=1 跳过拉取）" >&2; exit 2; }
+  if [[ -d "$SRC_DIR/.git" ]]; then
+    note "源码已存在，fetch $SRC_REF"
+    run git -C "$SRC_DIR" fetch --depth=1 origin "$SRC_REF"
+    run git -C "$SRC_DIR" checkout -f FETCH_HEAD
+  else
+    note "浅克隆 $SRC_URL ($SRC_REF) —— depth=1，不拉历史"
+    run git clone --depth=1 --single-branch -b "$SRC_REF" "$SRC_URL" "$SRC_DIR"
+  fi
+else
+  note "SKIP_FETCH=1，使用已有源码 $SRC_DIR"
+fi
+[[ -f "$SRC_DIR/Makefile" ]] || { echo "$SRC_DIR 不像内核源码树" >&2; exit 2; }
+KVER="$(sed -n 's/^VERSION *= *//p;s/^PATCHLEVEL *= *//p;s/^SUBLEVEL *= *//p' "$SRC_DIR/Makefile" | head -3 | tr '\n' '.' | sed 's/\.$//')"
+note "源码树版本: $KVER"
+
+# ------------------------------ 2. 工具链 ------------------------------------
+MAKE_ARGS=()
+CLANG_BIN=""
+setup_clang() {
+  local bin="$CLANG_DIR/bin/clang"
+  if [[ ! -x "$bin" && -x "$CLANG_DIR/$CLANG_SUBDIR/bin/clang" ]]; then
+    CLANG_DIR="$CLANG_DIR/$CLANG_SUBDIR"; bin="$CLANG_DIR/bin/clang"
+  fi
+  if [[ -x "$bin" ]]; then note "clang 已就绪: $bin"; return 0; fi
+
+  local archive="$CLANG_ARCHIVE_URL"
+  [[ -n "$archive" ]] || archive="${CLANG_URL}/+archive/refs/heads/${CLANG_REF}/${CLANG_SUBDIR}.tar.gz"
+  note "尝试 Gitiles 目录归档（最小体积，无需 git）: $archive"
+  mkdir -p "$CLANG_DIR"
+  if curl -fL --retry 3 --retry-delay 5 -o "$CLANG_DIR/clang.tar.gz" "$archive" 2>&1 | tee -a "$LOG"; then
+    run tar -xzf "$CLANG_DIR/clang.tar.gz" -C "$CLANG_DIR"
+    rm -f "$CLANG_DIR/clang.tar.gz"
+  else
+    note "归档下载失败，改用稀疏浅克隆"
+    rm -rf "$CLANG_DIR"
+    run git clone --depth=1 --filter=blob:none --sparse -b "$CLANG_REF" "$CLANG_URL" "$CLANG_DIR"
+    run git -C "$CLANG_DIR" sparse-checkout set "$CLANG_SUBDIR"
+  fi
+  if [[ ! -x "$CLANG_DIR/bin/clang" && -x "$CLANG_DIR/$CLANG_SUBDIR/bin/clang" ]]; then
+    CLANG_DIR="$CLANG_DIR/$CLANG_SUBDIR"
+  fi
+  [[ -x "$CLANG_DIR/bin/clang" ]]
+}
+
+case "$TOOLCHAIN" in
+  clang11)
+    if ! setup_clang; then
+      if [[ "$ALLOW_TOOLCHAIN_FALLBACK" == "1" ]]; then
+        note "!! clang 11 获取失败，按 ALLOW_TOOLCHAIN_FALLBACK=1 退回 GCC"
+        TOOLCHAIN=gcc
+      else
+        echo "clang 11 获取失败（可设 ALLOW_TOOLCHAIN_FALLBACK=1 退回 GCC）" >&2
+        exit 3
+      fi
+    fi
+    ;;
+  gcc) : ;;
+  *) echo "TOOLCHAIN 只能是 clang11 / gcc" >&2; exit 2 ;;
+esac
+
+if [[ "$TOOLCHAIN" == "clang11" ]]; then
+  CLANG_BIN="$CLANG_DIR/bin"
+  export PATH="$CLANG_BIN:$PATH"
+  ver="$("$CLANG_BIN/clang" --version 2>&1 | head -1 || true)"
+  note "clang: $ver"
+  [[ "$ver" == *"11.0.1"* ]] || note "!! 期望 clang 11.0.1 (r383902)，实际：$ver"
+  MAKE_ARGS=(ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+             CROSS_COMPILE="$CROSS_COMPILE"
+             LD=ld.lld NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump
+             STRIP=llvm-strip READELF=llvm-readelf AR=llvm-ar)
+else
+  command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1 || {
+    echo "找不到 ${CROSS_COMPILE}gcc（apt install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu）" >&2
+    exit 3; }
+  note "gcc: $("${CROSS_COMPILE}gcc" --version | head -1)"
+  MAKE_ARGS=(ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE")
+fi
+
+# --------------------- 3. GCC10+/13 兼容补丁 --------------------------------
+# (a) dtc 的 yylloc 多重定义：4.19 的 scripts/dtc/Makefile 用
+#     `HOST_EXTRACFLAGS := -I$(src)/libfdt`（makefile 赋值），命令行直接传
+#     HOSTCFLAGS/HOST_EXTRACFLAGS 会覆盖掉 -I$(src)/libfdt 而炸掉 dtc。
+#     正确做法是在该 Makefile 里追加一行（只影响 dtc 的 host 目标）。
+apply_dtc_fcommon() {
+  local mf="$SRC_DIR/scripts/dtc/Makefile"
+  [[ -f "$mf" ]] || { note "没有 scripts/dtc/Makefile，跳过 dtc 补丁"; return 0; }
+  if grep -q 'HOST_EXTRACFLAGS += -fcommon' "$mf"; then
+    note "dtc -fcommon 补丁已存在"; return 0
+  fi
+  printf '\n# build_kernel.sh: GCC10+ 默认 -fno-common，dtc 的 yylloc 会多重定义\nHOST_EXTRACFLAGS += -fcommon\n' >> "$mf"
+  note "已给 $mf 追加 HOST_EXTRACFLAGS += -fcommon"
+}
+host_gcc_major="$(gcc -dumpfullversion -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
+note "host gcc major=$host_gcc_major"
+if [[ "$DTC_FCOMMON" == "1" ]] || { [[ "$DTC_FCOMMON" == "auto" ]] && [[ "${host_gcc_major:-0}" -ge 10 ]]; }; then
+  apply_dtc_fcommon
+else
+  note "跳过 dtc -fcommon 补丁（DTC_FCOMMON=$DTC_FCOMMON, host gcc=$host_gcc_major）"
+fi
+
+# (b) 裸 `inline` → `static inline`（GCC13 对 4.19 头文件里非 static 的 inline
+#     函数定义/声明会报错）。只在 GCC 路径执行；改动清单写到 gcc_inline_fix.txt。
+fix_gcc_inline() {
+  local mode="$1"
+  [[ "$mode" == "0" ]] && { note "GCC_INLINE_FIX=0，跳过 inline 补丁"; return 0; }
+  local report="$OUT_DIR/gcc_inline_fix.txt"
+  python3 - "$SRC_DIR" "$mode" "$report" <<'PY' 2>&1 | tee -a "$LOG"
+import os, re, sys
+tree, mode, report = sys.argv[1], sys.argv[2], sys.argv[3]
+skip = {'tools', 'scripts', 'Documentation', 'out', '.git', 'firmware',
+        'prebuilts', 'vendor'}
+pat = re.compile(r'^([ \t]*)inline[ \t]+')
+hits, files = [], set()
+for root, dirs, fnames in os.walk(tree):
+    dirs[:] = [d for d in dirs if d not in skip]
+    for fn in fnames:
+        if not fn.endswith(('.h', '.c')):
+            continue
+        p = os.path.join(root, fn)
+        try:
+            with open(p, encoding='utf-8', errors='surrogateescape') as f:
+                lines = f.read().split('\n')
+        except OSError:
+            continue
+        dirty = False
+        for i, line in enumerate(lines):
+            s = line.lstrip()
+            if not pat.match(line):
+                continue
+            if s.startswith('*') or s.startswith('//') or s.startswith('#'):
+                continue
+            hits.append('%s:%d: %s' % (os.path.relpath(p, tree), i + 1, s[:110]))
+            if mode == '1':
+                lines[i] = pat.sub(r'\1static inline ', line, count=1)
+                dirty = True
+        if dirty:
+            with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                f.write('\n'.join(lines))
+            files.add(os.path.relpath(p, tree))
+with open(report, 'w') as f:
+    f.write('# mode=%s 命中 %d 行，涉及 %d 个文件\n' % (mode, len(hits), len(files)))
+    f.write('\n'.join(hits) + '\n')
+print('[inline-fix] mode=%s hits=%d files=%d report=%s' % (mode, len(hits), len(files), report))
+for h in hits[:15]:
+    print('   ' + h)
+PY
+}
+if [[ "$TOOLCHAIN" == "gcc" ]]; then
+  fix_gcc_inline "$GCC_INLINE_FIX"
+else
+  note "clang 路径不需要 inline 补丁（跳过）"
+fi
+
+# ------------------------------ 4. config ------------------------------------
+mkdir -p "$OBJ_DIR"
+if [[ "$CONFIG_BASE" == "stock" ]]; then
+  [[ -f "$STOCK_CONFIG" ]] || { echo "CONFIG_BASE=stock 但找不到 $STOCK_CONFIG" >&2; exit 2; }
+  note "config 基线 = 原厂 config（$STOCK_CONFIG）"
+  cp "$STOCK_CONFIG" "$OBJ_DIR/.config"
+  run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" olddefconfig
+elif [[ "$CONFIG_BASE" == "defconfig" ]]; then
+  [[ -n "$DEFCONFIG" ]] || { echo "CONFIG_BASE=defconfig 时必须给 DEFCONFIG" >&2; exit 2; }
+  note "config 基线 = make $DEFCONFIG"
+  run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" "$DEFCONFIG"
+else
+  echo "CONFIG_BASE 只能是 defconfig / stock" >&2; exit 2
+fi
+
+if [[ -x "$SRC_DIR/scripts/kconfig/merge_config.sh" ]]; then
+  run "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$OBJ_DIR" "$OBJ_DIR/.config" "$FRAGMENT"
+else
+  note "没有 merge_config.sh，直接把 fragment 追加到 .config"
+  cat "$FRAGMENT" >> "$OBJ_DIR/.config"
+fi
+run make -C "$SRC_DIR" O="$OBJ_DIR" "${MAKE_ARGS[@]}" olddefconfig
+
+# --- config 硬校验：缺任何一项都别往下编 ---
+check_cfg() {
+  local want="$1" file="$OBJ_DIR/.config"
+  if grep -qx "$want" "$file"; then
+    note "config OK: $want"
+  else
+    echo "[FATAL] .config 里没有 '$want'（merge/olddefconfig 把它丢了？源码树缺符号？）" | tee -a "$LOG" >&2
+    grep -n "${want%%=*}" "$file" | head -3 | tee -a "$LOG" >&2 || true
+    exit 4
+  fi
+}
+check_cfg "CONFIG_SECURITY_SELINUX=y"
+check_cfg "CONFIG_SECURITY_SELINUX_DEVELOP=y"
+check_cfg "CONFIG_SECURITY_SELINUX_BOOTPARAM=y"
+check_cfg "CONFIG_IKCONFIG=y"
+if grep -qx 'CONFIG_ALWAYS_ENFORCE=y' "$OBJ_DIR/.config"; then
+  echo "[FATAL] CONFIG_ALWAYS_ENFORCE=y 仍然开启 —— setenforce 不会生效" | tee -a "$LOG" >&2
+  exit 4
+fi
+if grep -qx 'CONFIG_LOCALVERSION_AUTO=y' "$OBJ_DIR/.config"; then
+  note "!! CONFIG_LOCALVERSION_AUTO=y：版本会带 -g<hash>，vermagic 变 → vendor 模块可能全挂"
+fi
+
+# ------------------------------ 5. 编译 --------------------------------------
+note "=== make -j$JOBS $TARGETS ==="
+# shellcheck disable=SC2086
+run make -C "$SRC_DIR" -j"$JOBS" O="$OBJ_DIR" "${MAKE_ARGS[@]}" $TARGETS
+
+IMG="$OBJ_DIR/arch/arm64/boot/Image"
+VMLINUX="$OBJ_DIR/vmlinux"
+[[ -s "$IMG" ]] || { echo "[FATAL] 没有产出 $IMG" | tee -a "$LOG" >&2; exit 5; }
+note "Image: $(stat -c%s "$IMG") B  sha256=$(sha256sum "$IMG" | cut -c1-16)"
+
+# ------------------------------ 6. 产物 --------------------------------------
+run python3 "$SCRIPT_DIR/repack_boot.py" gzip "$IMG" "$OUT_DIR/kernel.bin"
+cp "$OBJ_DIR/.config" "$OUT_DIR/config"
+[[ -s "$VMLINUX" ]] && cp "$VMLINUX" "$OUT_DIR/vmlinux" || note "没有 vmlinux（TARGETS 里去掉或磁盘不足）"
+
+# ------------------------------ 7. 静态验收 ----------------------------------
+VERIFY_RC=0
+V_ARGS=(--image "$OUT_DIR/kernel.bin" --config "$OUT_DIR/config")
+[[ -s "$OUT_DIR/vmlinux" ]] && V_ARGS+=(--vmlinux "$OUT_DIR/vmlinux")
+[[ -f "$STOCK_CONFIG" ]] && V_ARGS+=(--stock-config "$STOCK_CONFIG")
+set +e
+python3 "$SCRIPT_DIR/verify_kernel.py" "${V_ARGS[@]}" 2>&1 | tee "$OUT_DIR/verify.txt" | tee -a "$LOG"
+VERIFY_RC=${PIPESTATUS[0]}
+set -e
+note "verify_kernel.py rc=$VERIFY_RC"
+
+{
+  echo "=== build_kernel.sh summary ==="
+  echo "date_utc      : $(date -u +%FT%TZ)"
+  echo "src           : $SRC_URL@$SRC_REF"
+  echo "kernel_ver    : $KVER"
+  echo "toolchain     : $TOOLCHAIN"
+  echo "config_base   : $CONFIG_BASE (defconfig=${DEFCONFIG:-n/a})"
+  echo "targets       : $TARGETS"
+  echo "image         : $(stat -c%s "$IMG") B  sha256=$(sha256sum "$IMG" | cut -c1-64)"
+  echo "kernel.bin    : $(stat -c%s "$OUT_DIR/kernel.bin") B  sha256=$(sha256sum "$OUT_DIR/kernel.bin" | cut -c1-64)"
+  echo "config        : $(sha256sum "$OUT_DIR/config" | cut -c1-64)"
+  echo "verify_rc     : $VERIFY_RC"
+  echo "selinux       : $(grep -E '^CONFIG_SECURITY_SELINUX_(DEVELOP|BOOTPARAM)=' "$OUT_DIR/config" | tr '\n' ' ')"
+  echo "always_enforce: $(grep -E 'CONFIG_ALWAYS_ENFORCE' "$OUT_DIR/config" || echo '(符号不存在)')"
+  echo "localversion  : $(grep -E '^CONFIG_LOCALVERSION' "$OUT_DIR/config" | tr '\n' ' ')"
+} | tee "$OUT_DIR/summary.txt" | tee -a "$LOG"
+
+note "=== done, 产物在 $OUT_DIR ==="
+if [[ "$VERIFY_STRICT" == "1" && "$VERIFY_RC" != "0" ]]; then
+  echo "[FATAL] 静态验收未通过（见 $OUT_DIR/verify.txt）" >&2
+  exit 6
+fi

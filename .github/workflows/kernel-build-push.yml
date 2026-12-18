@@ -1,0 +1,176 @@
+# K10 / MT6765 (k62v1_64_bsp, Linux 4.19.127) 内核编译 + boot.img 重打包
+#
+# 放置位置：推到远端时必须放到仓库根的 .github/workflows/ 下才会被 GitHub 识别。
+# 本地它位于 work/kernel_build/.github/workflows/kernel-build.yml。
+#
+# 约定（前序会话教训）：
+#   * 每个 run 块显式 `set -euo pipefail`；`cmd | tee` 在没有 pipefail 时会吞退出码
+#   * 失败也要把日志发到 Release（匿名身份下载不了 Actions artifact / 日志）
+#   * Release 拒绝 0 字节 asset —— 收集步骤只用 `[ -s ]` 过滤，并强制写一个非空 README.txt
+#   * 只读克隆内核源码，绝不 push 到任何远端；不碰设备
+
+name: kernel-build push (K10 SELinux permissive, oppo mt6765)
+
+on:
+  push:
+    branches: [kernel-oppo-mt6765]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      PIPE: ${{ github.workspace }}/work/kernel_build
+      ASSETS: ${{ github.workspace }}/work/kernel_build/ci_assets
+      AVB_MODE: keep
+    steps:
+      - name: Checkout pipeline repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Runner facts
+        run: |
+          set -euo pipefail
+          echo "== $(uname -srm) =="; nproc; free -m | head -2; df -h / | tail -1
+          ls -l "$ASSETS" || { echo "!! 缺 ci_assets（见 README 的目录要求）"; exit 1; }
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+            device-tree-compiler python3 python-is-python3 git curl wget zip unzip \
+            ccache gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Free disk space
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android || true
+          df -h / | tail -1
+
+      - name: Fetch avbtool (only avb_mode=avbtool)
+        if: false
+        run: |
+          set -euo pipefail
+          url=''
+          [ -n "$url" ] || { echo "avb_mode=avbtool 必须给 avbtool_url"; exit 1; }
+          curl -fL --retry 3 -o "${{ github.workspace }}/avbtool.py" "$url"
+          python3 "${{ github.workspace }}/avbtool.py" version
+
+      - name: Build kernel
+        id: build
+        env:
+          SRC_URL: https://github.com/oppo-source/android_kernel_oppo_mt6765.git
+          SRC_REF: oppo/mt6765_r_11.1.4_a16
+          SRC_DIR: ${{ github.workspace }}/src
+          DEFCONFIG: 
+          CONFIG_BASE: stock
+          TOOLCHAIN: clang11
+          CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          CLANG_REF: android-11.0.0_r1
+          CLANG_SUBDIR: clang-r383902
+          CLANG_DIR: ${{ github.workspace }}/toolchain/clang
+          OUT_DIR: ${{ github.workspace }}/out
+          JOBS: 4
+          TARGETS: Image vmlinux
+          ALLOW_TOOLCHAIN_FALLBACK: 0
+        run: |
+          set -euo pipefail
+          bash "$PIPE/build_kernel.sh" 2>&1 | tee build_step.log
+
+      - name: SELinux symbol evidence
+        if: success() && hashFiles('out/vmlinux') != ''
+        run: |
+          set -uo pipefail
+          {
+            echo "# nm out/vmlinux | grep -E 'enforce|selinux_(init|state)'"
+            nm out/vmlinux 2>/dev/null | grep -E 'enforce|selinux_enforcing|selinux_init' || echo '(no match)'
+          } > out/selinux_syms.txt
+          cat out/selinux_syms.txt
+
+      - name: Repack boot.img
+        id: repack
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          ARGS=(--template "$ASSETS/header_template.bin"
+                --kernel out/kernel.bin --kernel-mode gzip
+                --ramdisk "$ASSETS/ramdisk.bin"
+                --dtb "$ASSETS/dtb.bin"
+                --partition-size 33554432
+                --out out/boot.img
+                --manifest out/boot_manifest.json)
+          case "$AVB_MODE" in
+            keep)    ARGS+=(--avb keep --vbmeta "$ASSETS/stock_vbmeta.bin") ;;
+            avbtool) ARGS+=(--avb avbtool --avbtool "${{ github.workspace }}/avbtool.py" \
+                            --key "$ASSETS/testkey_rsa2048.pem") ;;
+            none)    ARGS+=(--avb none) ;;
+          esac
+          python3 "$PIPE/repack_boot.py" build "${ARGS[@]}" 2>&1 | tee out/repack.log
+          python3 "$PIPE/repack_boot.py" info out/boot.img 2>&1 | tee out/boot_info.txt
+
+      - name: Check boot.img
+        id: check
+        run: |
+          set -euo pipefail
+          ARGS=(out/boot.img --kernel out/kernel.bin --ramdisk "$ASSETS/ramdisk.bin"
+                --dtb "$ASSETS/dtb.bin" --template "$ASSETS/header_template.bin"
+                --avb "$AVB_MODE")
+          [ "$AVB_MODE" = keep ] && ARGS+=(--vbmeta "$ASSETS/stock_vbmeta.bin")
+          python3 "$PIPE/repack_boot.py" check "${ARGS[@]}" 2>&1 | tee out/boot_check.txt
+
+      # ---------------- 收集与发布（失败也要发，便于匿名下载诊断） ----------------
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p dist
+          for f in out/kernel.bin out/Image out/boot.img out/config out/build.log \
+                   out/summary.txt out/verify.txt out/repack.log out/boot_info.txt \
+                   out/boot_check.txt out/boot_manifest.json out/selinux_syms.txt \
+                   out/gcc_inline_fix.txt build_step.log; do
+            [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
+          done
+          {
+            echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"
+            echo "config_base: stock  defconfig="
+            echo "toolchain  : clang11 (android-11.0.0_r1/clang-r383902)"
+            echo "avb_mode   : keep"
+            echo "job status : ${{ job.status }}"
+            echo
+            echo "产物说明：kernel.bin=已 gzip 的 Image（可直接给 repack_boot.py）；boot.img=32MiB 可刷镜像；"
+            echo "config=最终 .config；verify.txt=静态验收；boot_check.txt=重打包自检。"
+          } > dist/README.txt
+          find out -name 'Module.symvers' -size +0 -exec cp {} dist/Module.symvers \; 2>/dev/null || true
+          find out -name 'System.map' -size +0 -exec cp {} dist/System.map \; 2>/dev/null || true
+          ls -l dist
+
+      - name: Upload Actions artifact (需登录才能下载)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k10-kernel-${{ github.run_id }}
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Publish Release (匿名可下载)
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-${{ github.run_id }}
+          name: K10 kernel ${{ github.run_id }}
+          body_path: dist/README.txt
+          files: dist/*
+          fail_on_unmatched_files: false
+          draft: false
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

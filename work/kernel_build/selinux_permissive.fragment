@@ -1,0 +1,38 @@
+# K10 / MT6765 (k62v1_64_bsp, Linux 4.19.127) — 让 `setenforce 0` 可用
+#
+# 背景（实测，见 work/kernel_build/README.md）：
+#   原厂内核 config 里 `# CONFIG_SECURITY_SELINUX_DEVELOP is not set`，于是
+#   security/selinux/selinuxfs.c 里 `sel_write_enforce()` 整段被 #ifdef 掉
+#   （`.write = NULL`），现网 kallsyms 里也确实没有 sel_write_enforce 符号；
+#   `enforcing=` 启动参数同样只在 DEVELOP=y 下才存在。
+#   所以这不是靠 cmdline 能绕的，必须重编内核。
+#
+# 用法（build_kernel.sh 会自动 merge）：
+#   ./scripts/kconfig/merge_config.sh -m -O <obj> <obj>/.config selinux_permissive.fragment
+#   make O=<obj> olddefconfig
+# 源码树里不存在的符号会被 olddefconfig 丢弃（并打印 warning），属正常。
+
+# --- 必需：运行时可切 permissive ---
+CONFIG_SECURITY_SELINUX=y
+CONFIG_SECURITY_SELINUX_DEVELOP=y
+# --- 必需：让 cmdline 的 selinux=0 / enforcing=0 生效（救援用）---
+CONFIG_SECURITY_SELINUX_BOOTPARAM=y
+CONFIG_SECURITY_SELINUX_BOOTPARAM_VALUE=1
+# 不要开 DISABLE：它会让 security hooks 失去 __ro_after_init 保护，且只在
+# policy 加载前有效，对 setenforce 没帮助。
+# CONFIG_SECURITY_SELINUX_DISABLE is not set
+
+# --- MTK 私有加固开关（若源码树里有，必须关掉）---
+# 主线 4.19 没有这个符号；原厂 config 里也没有。识别方法见 README「MTK 私有补丁识别」。
+# CONFIG_ALWAYS_ENFORCE is not set
+
+# --- 保持 UTS / vermagic 与原厂完全一致 ---
+# 原厂 CONFIG_LOCALVERSION_AUTO=y 但版本串仍是干净的 4.19.127（无 git 后缀）。
+# CI 从 git 检出源码，若 AUTO=y 会得到 4.19.127-g<hash>，vermagic 变化 →
+# /vendor/lib/modules 下所有模块拒绝加载（ENOEXEC）。
+# CONFIG_LOCALVERSION_AUTO is not set
+CONFIG_LOCALVERSION=""
+
+# --- 保留内嵌 config，便于不刷机做静态验收 ---
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
