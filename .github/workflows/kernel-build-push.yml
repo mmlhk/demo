@@ -27,6 +27,7 @@ jobs:
       PIPE: ${{ github.workspace }}/work/kernel_build
       ASSETS: ${{ github.workspace }}/work/kernel_build/ci_assets
       AVB_MODE: keep
+      OUT: ${{ github.workspace }}/work/kernel_build/ci_out
     steps:
       - name: Checkout pipeline repo
         uses: actions/checkout@v4
@@ -68,15 +69,15 @@ jobs:
         env:
           SRC_URL: https://github.com/oppo-source/android_kernel_oppo_mt6765.git
           SRC_REF: oppo/mt6765_r_11.1.4_a16
-          SRC_DIR: ${{ github.workspace }}/src
+          SRC_DIR: ${{ github.workspace }}/work/kernel_build/ci_work/src
           DEFCONFIG: 
           CONFIG_BASE: stock
           TOOLCHAIN: clang11
           CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
           CLANG_REF: android-11.0.0_r1
           CLANG_SUBDIR: clang-r383902
-          CLANG_DIR: ${{ github.workspace }}/toolchain/clang
-          OUT_DIR: ${{ github.workspace }}/out
+          CLANG_DIR: ${{ github.workspace }}/work/kernel_build/ci_work/toolchain/clang
+          OUT_DIR: ${{ github.workspace }}/work/kernel_build/ci_out
           JOBS: 4
           TARGETS: Image vmlinux
           ALLOW_TOOLCHAIN_FALLBACK: 0
@@ -85,45 +86,45 @@ jobs:
           bash "$PIPE/build_kernel.sh" 2>&1 | tee build_step.log
 
       - name: SELinux symbol evidence
-        if: success() && hashFiles('out/vmlinux') != ''
+        if: success() && hashFiles('work/kernel_build/ci_out/vmlinux') != ''
         run: |
           set -uo pipefail
           {
-            echo "# nm out/vmlinux | grep -E 'enforce|selinux_(init|state)'"
-            nm out/vmlinux 2>/dev/null | grep -E 'enforce|selinux_enforcing|selinux_init' || echo '(no match)'
-          } > out/selinux_syms.txt
-          cat out/selinux_syms.txt
+            echo "# nm vmlinux | grep -E enforce|selinux_(init|state)"
+            nm "$OUT/vmlinux" 2>/dev/null | grep -E 'enforce|selinux_enforcing|selinux_init' || echo '(no match)'
+          } > "$OUT/selinux_syms.txt"
+          cat "$OUT/selinux_syms.txt"
 
       - name: Repack boot.img
         id: repack
         run: |
           set -euo pipefail
-          mkdir -p out
+          mkdir -p "$OUT"
           ARGS=(--template "$ASSETS/header_template.bin"
-                --kernel out/kernel.bin --kernel-mode gzip
+                --kernel "$OUT/kernel.bin" --kernel-mode gzip
                 --ramdisk "$ASSETS/ramdisk.bin"
                 --dtb "$ASSETS/dtb.bin"
                 --partition-size 33554432
-                --out out/boot.img
-                --manifest out/boot_manifest.json)
+                --out "$OUT/boot.img"
+                --manifest "$OUT/boot_manifest.json")
           case "$AVB_MODE" in
             keep)    ARGS+=(--avb keep --vbmeta "$ASSETS/stock_vbmeta.bin") ;;
             avbtool) ARGS+=(--avb avbtool --avbtool "${{ github.workspace }}/avbtool.py" \
                             --key "$ASSETS/testkey_rsa2048.pem") ;;
             none)    ARGS+=(--avb none) ;;
           esac
-          python3 "$PIPE/repack_boot.py" build "${ARGS[@]}" 2>&1 | tee out/repack.log
-          python3 "$PIPE/repack_boot.py" info out/boot.img 2>&1 | tee out/boot_info.txt
+          python3 "$PIPE/repack_boot.py" build "${ARGS[@]}" 2>&1 | tee "$OUT/repack.log"
+          python3 "$PIPE/repack_boot.py" info "$OUT/boot.img" 2>&1 | tee "$OUT/boot_info.txt"
 
       - name: Check boot.img
         id: check
         run: |
           set -euo pipefail
-          ARGS=(out/boot.img --kernel out/kernel.bin --ramdisk "$ASSETS/ramdisk.bin"
+          ARGS=("$OUT/boot.img" --kernel "$OUT/kernel.bin" --ramdisk "$ASSETS/ramdisk.bin"
                 --dtb "$ASSETS/dtb.bin" --template "$ASSETS/header_template.bin"
                 --avb "$AVB_MODE")
           [ "$AVB_MODE" = keep ] && ARGS+=(--vbmeta "$ASSETS/stock_vbmeta.bin")
-          python3 "$PIPE/repack_boot.py" check "${ARGS[@]}" 2>&1 | tee out/boot_check.txt
+          python3 "$PIPE/repack_boot.py" check "${ARGS[@]}" 2>&1 | tee "$OUT/boot_check.txt"
 
       # ---------------- 收集与发布（失败也要发，便于匿名下载诊断） ----------------
       - name: Collect artifacts
@@ -131,12 +132,13 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p dist
-          for f in out/kernel.bin out/Image out/boot.img out/config out/build.log \
-                   out/summary.txt out/verify.txt out/repack.log out/boot_info.txt \
-                   out/boot_check.txt out/boot_manifest.json out/selinux_syms.txt \
-                   out/gcc_inline_fix.txt build_step.log; do
+          for n in kernel.bin Image boot.img config build.log summary.txt verify.txt \
+                   repack.log boot_info.txt boot_check.txt boot_manifest.json \
+                   selinux_syms.txt gcc_inline_fix.txt; do
+            f="$OUT/$n"
             [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
           done
+          [ -s build_step.log ] && cp build_step.log dist/ && echo "collected build_step.log"
           {
             echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"
@@ -148,8 +150,8 @@ jobs:
             echo "产物说明：kernel.bin=已 gzip 的 Image（可直接给 repack_boot.py）；boot.img=32MiB 可刷镜像；"
             echo "config=最终 .config；verify.txt=静态验收；boot_check.txt=重打包自检。"
           } > dist/README.txt
-          find out -name 'Module.symvers' -size +0 -exec cp {} dist/Module.symvers \; 2>/dev/null || true
-          find out -name 'System.map' -size +0 -exec cp {} dist/System.map \; 2>/dev/null || true
+          find "$OUT" -name 'Module.symvers' -size +0 -exec cp {} dist/Module.symvers \; 2>/dev/null || true
+          find "$OUT" -name 'System.map' -size +0 -exec cp {} dist/System.map \; 2>/dev/null || true
           ls -l dist
 
       - name: Upload Actions artifact (需登录才能下载)
