@@ -259,6 +259,7 @@ fi
 # ---- 裁剪树自愈：按 make 的报错**精确**补空桩后重试（预补桩漏掉的情况兜底） ----
 MISSING_KCONFIG=""
 MISSING_TARGETS=""
+MISSING_HEADERS=""
 
 _kconfig_once() {   # $@ = make 目标
   local tmp; tmp="$(mktemp)"
@@ -315,6 +316,9 @@ _build_once() {
   fi
   cat "$tmp" | tee -a "$LOG"
   MISSING_TARGETS="$(grep -oE "No rule to make target '[^']+'" "$tmp" | sed -E "s/.*'(.*)'/\1/" | sort -u || true)"
+  MISSING_HEADERS="$(grep -oE "fatal error: '[^']+' file not found|fatal error: [^ :]+: No such file or directory" "$tmp" \
+    | sed -E "s/fatal error: '([^']+)' file not found/\1/; s/fatal error: ([^ :]+): No such file or directory/\1/" \
+    | sort -u || true)"
   rm -f "$tmp"
   return 1
 }
@@ -323,13 +327,13 @@ build_with_repair() {
   local tries=0 f d fixed
   while :; do
     if _build_once; then return 0; fi
-    if [[ -z "$MISSING_TARGETS" ]]; then
-      echo "[FATAL] 编译失败且没有可自动修复的缺失目标（见 build.log 尾部）" | tee -a "$LOG" >&2
+    if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" ]]; then
+      echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件（见 build.log 尾部）" | tee -a "$LOG" >&2
       return 1
     fi
     tries=$((tries+1))
-    if [[ "$tries" -gt 25 ]]; then
-      echo "[FATAL] kbuild 补桩超过 25 轮" | tee -a "$LOG" >&2; return 1
+    if [[ "$tries" -gt 60 ]]; then
+      echo "[FATAL] kbuild 补桩超过 60 轮" | tee -a "$LOG" >&2; return 1
     fi
     REPAIR_APPEND=1 REPAIR_REASON="kbuild retry #$tries" SRC_DIR="$SRC_DIR" OUT_DIR="$OUT_DIR" \
       bash "$SCRIPT_DIR/repair_tree.sh" >>"$LOG" 2>&1 || true
@@ -353,8 +357,25 @@ build_with_repair() {
       fixed=$((fixed+1))
       echo "[repair] STUB-MAKEFILE $d/Makefile" | tee -a "$LOG"
     done <<< "$MISSING_TARGETS"
+    # --- 缺头文件：被裁掉的 vendor/oplus 头 → 建空头文件（只补树里确实不存在的） ---
+    local h
+    while IFS= read -r h; do
+      [[ -n "$h" ]] || continue
+      case "$h" in /*|*'$'*) echo "[repair] SKIP header $h" | tee -a "$LOG"; continue ;; esac
+      if find "$SRC_DIR" -path "*/$h" -print -quit 2>/dev/null | grep -q .; then
+        echo "[repair] 头文件在树里已存在仍报错，需人工处理: $h" | tee -a "$LOG"; continue
+      fi
+      if ! mkdir -p "$SRC_DIR/include/$(dirname "$h")" 2>>"$LOG"; then
+        echo "[repair] MKDIR-FAIL include/$(dirname "$h")" | tee -a "$LOG"; continue
+      fi
+      if ! : > "$SRC_DIR/include/$h" 2>>"$LOG"; then
+        echo "[repair] CREATE-FAIL include/$h" | tee -a "$LOG"; continue
+      fi
+      fixed=$((fixed+1))
+      echo "[repair] STUB-HEADER include/$h" | tee -a "$LOG"
+    done <<< "$MISSING_HEADERS"
     if [[ "$fixed" -eq 0 ]]; then
-      echo "[FATAL] 缺失目标无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
+      echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
     fi
   done
 }
