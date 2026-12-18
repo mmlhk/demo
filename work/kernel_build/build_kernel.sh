@@ -260,6 +260,8 @@ fi
 MISSING_KCONFIG=""
 MISSING_TARGETS=""
 MISSING_HEADERS=""
+UNDECL_RECORDS=""
+STOCK_SYMBOLS="${STOCK_SYMBOLS:-$SCRIPT_DIR/stock_symbols.txt}"
 
 # ---- 捐赠树：公开树被裁掉的 vendor/oplus 私有件，从同 SoC 的兄弟树拉真实文件 ----
 # 实测：realme-mediatek-dev/android_kernel_realme_mt6765@android-11.0 有
@@ -347,6 +349,7 @@ _build_once() {
   fi
   cat "$tmp" | tee -a "$LOG"
   MISSING_TARGETS="$(grep -oE "No rule to make target '[^']+'" "$tmp" | sed -E "s/.*'(.*)'/\1/" | sort -u || true)"
+  UNDECL_RECORDS="$(grep -oE "^[^ :]+\.(c|h|S):[0-9]+:[0-9]+: error: (implicit declaration of function|use of undeclared identifier) '[^']+'" "$tmp" | sort -u || true)"
   MISSING_HEADERS="$(grep -oE "fatal error: '[^']+' file not found|fatal error: [^ :]+: No such file or directory" "$tmp" \
     | sed -E "s/fatal error: '([^']+)' file not found/\1/; s/fatal error: ([^ :]+): No such file or directory/\1/" \
     | sort -u || true)"
@@ -355,11 +358,11 @@ _build_once() {
 }
 
 build_with_repair() {
-  local tries=0 f d fixed h clean base ext got
+  local tries=0 f d fixed h clean base ext got rec file line rest sym rel
   while :; do
     if _build_once; then return 0; fi
-    if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" ]]; then
-      echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件（见 build.log 尾部）" | tee -a "$LOG" >&2
+    if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" && -z "$UNDECL_RECORDS" ]]; then
+      echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件/未声明符号（见 build.log 尾部）" | tee -a "$LOG" >&2
       return 1
     fi
     tries=$((tries+1))
@@ -429,6 +432,43 @@ build_with_repair() {
       fixed=$((fixed+1))
       echo "[repair] STUB-HEADER include/$h（捐赠树也没有 → 空桩）" | tee -a "$LOG"
     done <<< "$MISSING_HEADERS"
+    # --- 未声明符号：原厂内核里没有该符号 → 本机不需要的厂商私有特性，注释掉调用行 ---
+    local rec file line rest sym rel
+    while IFS= read -r rec; do
+      [[ -n "$rec" ]] || continue
+      file="${rec%%:*}"; rest="${rec#*:}"; line="${rest%%:*}"; rest="${rest#*:}"; rest="${rest#*:}"
+      sym="$(printf '%s' "$rest" | sed -E "s/.*'([^']+)'.*/\1/")"
+      case "$file" in
+        "$SRC_DIR"/*) rel="${file#"$SRC_DIR"/}" ;;
+        *) echo "[repair] SKIP-UNDECL(不在源码树) $rec" | tee -a "$LOG"; continue ;;
+      esac
+      if [[ -f "$STOCK_SYMBOLS" ]] && grep -qxF "$sym" "$STOCK_SYMBOLS"; then
+        echo "[repair] 符号 $sym 在原厂内核里存在，需人工处理（不自动注释）: $rel:$line" | tee -a "$LOG"; continue
+      fi
+      [[ -f "$SRC_DIR/$rel" ]] || { echo "[repair] SKIP-UNDECL(文件不存在) $rel" | tee -a "$LOG"; continue; }
+      if python3 - "$SRC_DIR/$rel" "$line" "$sym" >>"$LOG" 2>&1 <<'PYEOF'
+import sys
+path, line, sym = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+with open(path, encoding='utf-8', errors='surrogateescape') as f:
+    lines = f.read().split('\n')
+i = line - 1
+if not (0 <= i < len(lines)):
+    print('out-of-range'); sys.exit(1)
+orig = lines[i]
+if 'NEUTRALIZED' in orig:
+    print('already'); sys.exit(0)
+lines[i] = '/* NEUTRALIZED(%s): %s */' % (sym, orig.strip())
+with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
+    f.write('\n'.join(lines))
+print('patched')
+PYEOF
+      then
+        fixed=$((fixed+1))
+        echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 注释掉调用)" | tee -a "$LOG"
+      else
+        echo "[repair] NEUTRALIZE-FAIL $rel:$line ($sym)" | tee -a "$LOG"
+      fi
+    done <<< "$UNDECL_RECORDS"
     if [[ "$fixed" -eq 0 ]]; then
       echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
     fi
