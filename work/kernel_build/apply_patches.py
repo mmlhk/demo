@@ -182,6 +182,32 @@ PATCHES.append({
              '                -Wno-error=unused-private-field\n'),
 })
 
+# ---- v21：disp_lcm.c 的三处"特性关闭后遗症" ----
+# (a) struct LCM_DRIVER::shutdown_power 被 #ifdef OPLUS_BUG_STABILITY 包着（现已关闭），
+#     但 disp_lcm.c 里对它的使用**没有被门控**（源码里对应的 #ifdef 被注释掉了）。
+#     做法：把该成员在结构体里无条件声明（只是个函数指针；本机没有面板驱动会填它 → 恒为 NULL，
+#     那些 if (lcm_drv->shutdown_power) 判断自然为假）。
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/misc/mediatek/lcm/inc/lcm_drv.h',
+    'pattern': r'\tvoid \(\*resume_power\)\(void\);',
+    'repl': ('\tvoid (*resume_power)(void);\n'
+             '\tvoid (*shutdown_power)(void); /* NEUTRALIZED: was gated by OPLUS_BUG_STABILITY, '
+             'used unguarded in disp_lcm.c */'),
+    'probe': 'NEUTRALIZED: was gated by OPLUS_BUG_STABILITY',
+})
+
+# (b) disp_lcm.c 里 <linux/delay.h>（msleep）和 disp_helper.h（disp_helper_get_option）
+#     原本被特性宏门控或在别处按条件包含；这两个符号在原厂内核里都存在，
+#     所以自动插桩机制按规则拒绝处理 —— 这里直接补上无条件包含。
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/misc/mediatek/video/mt6765/videox/disp_lcm.c',
+    'pattern': r'#include "disp_lcm\.h"\n',
+    'repl': ('#include "disp_lcm.h"\n'
+             '#include <linux/delay.h>   /* NEUTRALIZED-INCLUDES: was gated by OPLUS_BUG_STABILITY */\n'
+             '#include "disp_helper.h"    /* NEUTRALIZED-INCLUDES: disp_helper_get_option */\n'),
+    'probe': 'NEUTRALIZED-INCLUDES',
+})
+
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
@@ -280,11 +306,11 @@ def do_regex(patch, full):
     import re as _re
     with open(full, encoding='utf-8', errors='surrogateescape') as f:
         src = f.read()
+    probe = patch.get('probe')
+    if probe and probe in src:          # 先看探针：有些补丁的模式在打完补丁后仍然匹配
+        print('[patch] already %s' % patch['path']); return 'skip'
     pat = _re.compile(patch['pattern'], patch.get('flags', 0))
     if not pat.search(src):
-        probe = patch.get('probe')
-        if probe and probe in src:
-            print('[patch] already %s' % patch['path']); return 'skip'
         print('[patch] REGEX-NO-MATCH %s' % patch['path']); return 'fail'
     out, n = pat.subn(patch['repl'], src, count=patch.get('count', 1))
     with open(full, 'w', encoding='utf-8', errors='surrogateescape') as f:
