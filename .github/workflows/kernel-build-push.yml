@@ -82,6 +82,11 @@ jobs:
           OUT_DIR="${{ github.workspace }}/work/kernel_build/ci_out" \
           bash "$PIPE/fetch_donor.sh" 2>&1 | tee donor_step.log
 
+      - name: Apply manual patches (idempotent)
+        run: |
+          set -euo pipefail
+          python3 "$PIPE/apply_patches.py" "${{ github.workspace }}/work/kernel_build/ci_work/src" 2>&1 | tee patch_step.log
+
       - name: Build kernel
         id: build
         env:
@@ -160,6 +165,7 @@ jobs:
           [ -s build_step.log ] && cp build_step.log dist/ && echo "collected build_step.log"
           [ -s repair_step.log ] && cp repair_step.log dist/ && echo "collected repair_step.log"
           [ -s donor_step.log ] && cp donor_step.log dist/ && echo "collected donor_step.log"
+          [ -s patch_step.log ] && cp patch_step.log dist/ && echo "collected patch_step.log"
           {
             echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"

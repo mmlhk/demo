@@ -443,28 +443,36 @@ build_with_repair() {
         *) echo "[repair] SKIP-UNDECL(不在源码树) $rec" | tee -a "$LOG"; continue ;;
       esac
       if [[ -f "$STOCK_SYMBOLS" ]] && grep -qxF "$sym" "$STOCK_SYMBOLS"; then
-        echo "[repair] 符号 $sym 在原厂内核里存在，需人工处理（不自动注释）: $rel:$line" | tee -a "$LOG"; continue
+        echo "[repair] 符号 $sym 在原厂内核里存在，需人工处理（不自动插桩）: $rel:$line" | tee -a "$LOG"; continue
       fi
       [[ -f "$SRC_DIR/$rel" ]] || { echo "[repair] SKIP-UNDECL(文件不存在) $rel" | tee -a "$LOG"; continue; }
-      if python3 - "$SRC_DIR/$rel" "$line" "$sym" >>"$LOG" 2>&1 <<'PYEOF'
-import sys
-path, line, sym = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+      kind=identifier
+      case "$rest" in *"implicit declaration of function"*) kind=function ;; esac
+      if python3 - "$SRC_DIR/$rel" "$line" "$sym" "$kind" >>"$LOG" 2>&1 <<'PYEOF'
+import re, sys
+path, line, sym, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 with open(path, encoding='utf-8', errors='surrogateescape') as f:
     lines = f.read().split('\n')
 i = line - 1
 if not (0 <= i < len(lines)):
     print('out-of-range'); sys.exit(1)
-orig = lines[i]
-if 'NEUTRALIZED' in orig:
+marker = '/* NEUTRALIZED(%s)' % sym
+if any(marker in l for l in lines):
     print('already'); sys.exit(0)
-lines[i] = '/* NEUTRALIZED(%s): %s */' % (sym, orig.strip())
+text = lines[i]
+m = re.search(r'\b%s\b' % re.escape(sym), text)
+func_like = (kind == 'function')
+if m:
+    func_like = text[m.end():].lstrip().startswith('(')
+define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
+lines[i:i] = ['/* NEUTRALIZED(%s): not in stock kernel */' % sym, define]
 with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
     f.write('\n'.join(lines))
-print('patched')
+print('patched', 'function-like' if func_like else 'object-like')
 PYEOF
       then
         fixed=$((fixed+1))
-        echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 注释掉调用)" | tee -a "$LOG"
+        echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 在该行上方插入宏桩)" | tee -a "$LOG"
       else
         echo "[repair] NEUTRALIZE-FAIL $rel:$line ($sym)" | tee -a "$LOG"
       fi
