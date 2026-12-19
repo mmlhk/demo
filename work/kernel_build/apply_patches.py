@@ -104,6 +104,18 @@ PATCHES.append({
     'probe': 'NEUTRALIZED: ODM panel driver missing',
 })
 
+# ---- v18：把 OPPO 特性宏关掉后，大量"声明在 #ifdef 外面、只在 #ifdef 里面用"的变量/函数
+#      会变成 unused，而树里开着 -Werror（例如 DW9718TAF.c 的 af_step）。
+#      在顶层 Makefile 末尾追加 -Wno-error=...（警告仍然打印，只是不再致命）。
+PATCHES.append({
+    'kind': 'append', 'path': 'Makefile',
+    'marker': '# NEUTRALIZED-FLAGS',
+    'text': ('\n# NEUTRALIZED-FLAGS: stubbing/disabling vendor features leaves unused symbols behind\n'
+             'KBUILD_CFLAGS += -Wno-error=unused-variable -Wno-error=unused-function \\\n'
+             '                -Wno-error=unused-value -Wno-error=unused-const-variable \\\n'
+             '                -Wno-error=unused-private-field\n'),
+})
+
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
@@ -128,6 +140,19 @@ def neutralize_file(path, note):
     with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
         f.write(body)
     print('[patch] neutralized %s' % path); return 'ok'
+
+
+def do_append(patch, full):
+    """文件末尾追加（marker 已存在则跳过）。"""
+    with open(full, encoding='utf-8', errors='surrogateescape') as f:
+        src = f.read()
+    if patch['marker'] in src:
+        print('[patch] already %s' % patch['path']); return 'skip'
+    if not src.endswith('\n'):
+        src += '\n'
+    with open(full, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(src + patch['text'])
+    print('[patch] appended %s' % patch['path']); return 'ok'
 
 
 def do_regex(patch, full):
@@ -183,6 +208,8 @@ def main():
             continue
         if kind == 'neutralize':
             r = neutralize_file(full, patch['note'])
+        elif kind == 'append':
+            r = do_append(patch, full)
         elif kind == 'regex':
             r = do_regex(patch, full)
         else:
