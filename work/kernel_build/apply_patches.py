@@ -20,6 +20,72 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else '.'
 OPLUS_FEATURES = os.environ.get('OPLUS_FEATURES', 'off').strip().lower()
 NEUTRAL_MARK = '# NEUTRALIZED-FILE'
 
+OPLUS_MACROS = [
+    'COLOROS_EDIT',
+    'OPLUS_ARCH_EXTENDS',
+    'OPLUS_ARCH_EXTEND',
+    'OPLUS_ARCH_INJECT',
+    'OPLUS_BUG_COMPATIBILITY',
+    'OPLUS_BUG_DEBUG',
+    'OPLUS_BUG_STABILITY',
+    'OPLUS_FEATURE_AGINGTEST',
+    'OPLUS_FEATURE_AOD',
+    'OPLUS_FEATURE_APP_MONITOR',
+    'OPLUS_FEATURE_BATTERY',
+    'OPLUS_FEATURE_CAMERA_COMMON',
+    'OPLUS_FEATURE_CHG_BASIC',
+    'OPLUS_FEATURE_DATA_EVAL',
+    'OPLUS_FEATURE_DC',
+    'OPLUS_FEATURE_ENABLE_MODEM_DB',
+    'OPLUS_FEATURE_ENGINEERTOOLS',
+    'OPLUS_FEATURE_EXFAT_SUPPORT',
+    'OPLUS_FEATURE_FACERECOGNITION',
+    'OPLUS_FEATURE_FASTBOOT_UNLOCK_VERIFY',
+    'OPLUS_FEATURE_FG_IO_OPT',
+    'OPLUS_FEATURE_FINGERPRINT',
+    'OPLUS_FEATURE_HANS_FREEZE',
+    'OPLUS_FEATURE_HEALTHINFO',
+    'OPLUS_FEATURE_IOMONITOR',
+    'OPLUS_FEATURE_LOWMEM_DBG',
+    'OPLUS_FEATURE_MEMLEAK_DETECT',
+    'OPLUS_FEATURE_MIPICLKCHANGE',
+    'OPLUS_FEATURE_MMC_DRIVER',
+    'OPLUS_FEATURE_MM_FEEDBACK',
+    'OPLUS_FEATURE_MTK_ION_SEPARATE_LOCK',
+    'OPLUS_FEATURE_MULTI_FREEAREA',
+    'OPLUS_FEATURE_MULTI_KSWAPD',
+    'OPLUS_FEATURE_NFC_CONSOFT',
+    'OPLUS_FEATURE_ONSCREENFINGERPRINT',
+    'OPLUS_FEATURE_OSC',
+    'OPLUS_FEATURE_PHOENIX',
+    'OPLUS_FEATURE_POWERINFO_STANDBY',
+    'OPLUS_FEATURE_PROCESS_RECLAIM',
+    'OPLUS_FEATURE_RESET_ROLLBACK_INDEX',
+    'OPLUS_FEATURE_SDCARD',
+    'OPLUS_FEATURE_SDCARDFS_SUPPORT',
+    'OPLUS_FEATURE_SELINUX_CONTROL_LOG',
+    'OPLUS_FEATURE_SENSOR',
+    'OPLUS_FEATURE_SENSOR_ALGORITHM',
+    'OPLUS_FEATURE_SENSOR_SMEM',
+    'OPLUS_FEATURE_SENSOR_WISELIGHT',
+    'OPLUS_FEATURE_SPEAKER_MUTE',
+    'OPLUS_FEATURE_STORAGE_TOOL',
+    'OPLUS_FEATURE_TASK_CPUSTATS',
+    'OPLUS_FEATURE_THEIA',
+    'OPLUS_FEATURE_TP_BASIC',
+    'OPLUS_FEATURE_TP_BSPFWUPDATE',
+    'OPLUS_FEATURE_UFS_DRIVER',
+    'OPLUS_FEATURE_UFS_SHOW_LATENCY',
+    'OPLUS_FEATURE_UIFIRST',
+    'OPLUS_FEATURE_VIRTUAL_RESERVE_MEMORY',
+    'OPLUS_FEATURE_WIFI_LIMMITBGSPEED',
+    'OPLUS_FEATURE_WIFI_MTUDETECT',
+    'OPLUS_FEATURE_WIFI_RUSUPGRADE',
+    'OPLUS_FEATURE_WIFI_SLA',
+    'OPLUS_FEATURE_ZRAM_OPT',
+    'VENDOR_EDIT',
+]
+
 PATCHES = []
 
 if OPLUS_FEATURES == 'off':
@@ -116,6 +182,26 @@ PATCHES.append({
              '                -Wno-error=unused-private-field\n'),
 })
 
+# ---- v19：只中和根目录的 OplusKernelEnvConfig.mk 不够——有些目录用 ccflags-y 自己 -D 特性宏
+#      （例如 lens/mtk/sub2 又把 OPLUS_FEATURE_CAMERA_COMMON 打开了，导致 g_stAF_DrvList 里那条
+#        BU64253TEAF 记录被编译，而它的函数声明在缺失的头文件里 → 我们的宏桩又把结构体初始化搞坏）。
+#      做法：生成一个强制包含头，把所有 OPLUS/OPPO/ColorOS 特性宏 #undef 掉，
+#            再用 -include 让它进到**每个**翻译单元（命令行的 -D 在处理第一个文件前就生效，
+#            所以 #undef 能覆盖它们）。
+PATCHES.append({
+    'kind': 'create', 'path': 'oplus_feature_off.h',
+    'marker': 'NEUTRALIZED-FLAGS',
+    'text': ('/* NEUTRALIZED-FLAGS: device stock kernel has none of the OPPO/ColorOS features.\n'
+                ' * Force-included into every TU so per-directory -D injections cannot switch them on. */\n'
+                + ''.join('#undef %s\n' % m for m in OPLUS_MACROS)),
+})
+PATCHES.append({
+    'kind': 'append', 'path': 'Makefile',
+    'marker': '# NEUTRALIZED-FEATURE-OFF',
+    'text': ('\n# NEUTRALIZED-FEATURE-OFF: force-include the #undef header into every TU\n'
+             'KBUILD_CFLAGS += -include $(srctree)/oplus_feature_off.h\n'),
+})
+
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
@@ -140,6 +226,20 @@ def neutralize_file(path, note):
     with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
         f.write(body)
     print('[patch] neutralized %s' % path); return 'ok'
+
+
+def do_create(patch, full):
+    """新建文件（marker 已存在则跳过；绝不覆盖已有真实文件）。"""
+    marker = patch['marker']
+    if os.path.isfile(full):
+        with open(full, encoding='utf-8', errors='surrogateescape') as f:
+            if marker in f.read():
+                print('[patch] already %s' % patch['path']); return 'skip'
+        print('[patch] EXISTS-NOT-OVERWRITTEN %s' % patch['path']); return 'skip'
+    os.makedirs(os.path.dirname(full) or '.', exist_ok=True)
+    with open(full, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(patch['text'])
+    print('[patch] created %s' % patch['path']); return 'ok'
 
 
 def do_append(patch, full):
@@ -199,7 +299,7 @@ def main():
                 ok += (r == 'ok'); skip += (r == 'skip'); fail += (r != 'ok' and r != 'skip')
             continue
         full = os.path.join(SRC, patch['path'])
-        if not os.path.isfile(full):
+        if not os.path.isfile(full) and kind != 'create':
             print('[patch] MISSING %s' % patch['path'])
             if kind == 'neutralize':
                 skip += 1
@@ -210,6 +310,8 @@ def main():
             r = neutralize_file(full, patch['note'])
         elif kind == 'append':
             r = do_append(patch, full)
+        elif kind == 'create':
+            r = do_create(patch, full)
         elif kind == 'regex':
             r = do_regex(patch, full)
         else:
