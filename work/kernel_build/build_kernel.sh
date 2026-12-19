@@ -464,23 +464,26 @@ with open(path, encoding='utf-8', errors='surrogateescape') as f:
 marker = '/* NEUTRALIZED(%s)' % sym
 if any(marker in l for l in lines):
     print('already'); sys.exit(0)
-i = line - 1
-if not (0 <= i < len(lines)):
-    print('out-of-range'); sys.exit(1)
-text = lines[i]
-m = re.search(r'\b%s\b' % re.escape(sym), text)
+pat = re.compile(r'\b%s\b' % re.escape(sym))
+# 宏必须定义在**第一次出现之前**（不是"最后一个 #include 之后"——像 mm/slub.c 这种文件
+# 末尾还有 #include，插在那里对第 1792 行的使用无效）
+first = None
+for k, l in enumerate(lines):
+    if pat.search(l):
+        first = k
+        break
+if first is None:
+    first = max(0, min(line - 1, len(lines) - 1))
+ref = lines[line - 1] if 0 <= line - 1 < len(lines) else lines[first]
+m = pat.search(ref)
 func_like = (kind == 'function')
 if m:
-    func_like = text[m.end():].lstrip().startswith('(')
+    func_like = ref[m.end():].lstrip().startswith('(')
 define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
-ins = 0
-for k, l in enumerate(lines):
-    if l.lstrip().startswith('#include'):
-        ins = k + 1
-lines[ins:ins] = ['', marker + ': not in stock kernel */', define]
+lines[first:first] = ['', marker + ': not in stock kernel */', define]
 with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
     f.write('\n'.join(lines))
-print('patched', 'function-like' if func_like else 'object-like', 'at line', ins + 1)
+print('patched', 'function-like' if func_like else 'object-like', 'before line', first + 1)
 PYEOF
 )" || true
       printf '%s\n' "$out" >> "$LOG"
