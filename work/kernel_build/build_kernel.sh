@@ -439,64 +439,87 @@ build_with_repair() {
       fixed=$((fixed+1))
       echo "[repair] STUB-HEADER include/$h（捐赠树也没有 → 空桩）" | tee -a "$LOG"
     done <<< "$MISSING_HEADERS"
-    # --- 未声明符号：原厂内核里没有该符号 → 本机不需要的厂商私有特性，注释掉调用行 ---
-    local rec file line rest sym rel
-    while IFS= read -r rec; do
-      [[ -n "$rec" ]] || continue
-      file="${rec%%:*}"; rest="${rec#*:}"; line="${rest%%:*}"; rest="${rest#*:}"; rest="${rest#*:}"
-      sym="$(printf '%s' "$rest" | sed -E "s/.*'([^']+)'.*/\1/")"
-      case "$file" in
-        "$SRC_DIR"/*) rel="${file#"$SRC_DIR"/}" ;;
-        *) echo "[repair] SKIP-UNDECL(不在源码树) $rec" | tee -a "$LOG"; continue ;;
-      esac
-      if [[ -f "$STOCK_SYMBOLS" ]] && grep -qxF "$sym" "$STOCK_SYMBOLS"; then
-        echo "[repair] 符号 $sym 在原厂内核里存在，需人工处理（不自动插桩）: $rel:$line" | tee -a "$LOG"; continue
-      fi
-      [[ -f "$SRC_DIR/$rel" ]] || { echo "[repair] SKIP-UNDECL(文件不存在) $rel" | tee -a "$LOG"; continue; }
-      kind=identifier
-      case "$rest" in *"implicit declaration of function"*) kind=function ;; esac
-      local out
-      out="$(python3 - "$SRC_DIR/$rel" "$line" "$sym" "$kind" 2>&1 <<'PYEOF'
-import re, sys
-path, line, sym, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-with open(path, encoding='utf-8', errors='surrogateescape') as f:
-    lines = f.read().split('\n')
-marker = '/* NEUTRALIZED(%s)' % sym
-if any(marker in l for l in lines):
-    print('already'); sys.exit(0)
-pat = re.compile(r'\b%s\b' % re.escape(sym))
-# 宏必须定义在**第一次出现之前**（不是"最后一个 #include 之后"——像 mm/slub.c 这种文件
-# 末尾还有 #include，插在那里对第 1792 行的使用无效）
-first = None
-for k, l in enumerate(lines):
-    if pat.search(l):
-        first = k
-        break
-if first is None:
-    first = max(0, min(line - 1, len(lines) - 1))
-ref = lines[line - 1] if 0 <= line - 1 < len(lines) else lines[first]
-m = pat.search(ref)
-func_like = (kind == 'function')
-if m:
-    func_like = ref[m.end():].lstrip().startswith('(')
-define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
-lines[first:first] = ['', marker + ': not in stock kernel */', define]
-with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
-    f.write('\n'.join(lines))
-print('patched', 'function-like' if func_like else 'object-like', 'before line', first + 1)
+    # --- 未声明符号：原厂内核里没有该符号 → 本机不需要的厂商私有特性，在使用行上方插宏桩 ---
+    # 全部记录交给一个 python 一次处理：按 (文件, 符号) 取**最小行号**（宏必须先于所有使用），
+    # 同一文件内按行号**从大到小**插入（避免行号漂移），并按"标记行是否在使用点之前"判断是否已生效。
+    if [[ -n "$UNDECL_RECORDS" ]]; then
+      local recfile out
+      recfile="$OUT_DIR/undecl_records.txt"
+      printf '%s\n' "$UNDECL_RECORDS" > "$recfile"
+      out="$(python3 - "$SRC_DIR" "$STOCK_SYMBOLS" "$recfile" 2>&1 <<'PYEOF'
+import collections, re, sys
+
+src_dir, stock_file, rec_file = sys.argv[1], sys.argv[2], sys.argv[3]
+stock = set()
+try:
+    with open(stock_file, encoding='utf-8', errors='surrogateescape') as f:
+        stock = {l.strip() for l in f if l.strip()}
+except OSError:
+    pass
+
+pat_rec = re.compile(r"^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+): error: "
+                     r"(?P<kind>implicit declaration of function|use of undeclared identifier) "
+                     r"'(?P<sym>[^']+)'$")
+groups = {}
+with open(rec_file, encoding='utf-8', errors='surrogateescape') as f:
+    for raw in f:
+        m = pat_rec.match(raw.strip())
+        if not m:
+            continue
+        key = (m['file'], m['sym'])
+        ln = int(m['line'])
+        if key not in groups or ln < groups[key][0]:
+            groups[key] = (ln, m['kind'])
+
+by_file = collections.defaultdict(list)
+for (fpath, sym), (ln, kind) in groups.items():
+    by_file[fpath].append((ln, sym, kind))
+
+for fpath, items in by_file.items():
+    if not fpath.startswith(src_dir + '/'):
+        print('skip-outside %s' % fpath)
+        continue
+    rel = fpath[len(src_dir) + 1:]
+    p = src_dir + '/' + rel
+    try:
+        with open(p, encoding='utf-8', errors='surrogateescape') as fh:
+            lines = fh.read().split('\n')
+    except OSError as e:
+        print('fail-open %s %s' % (rel, e))
+        continue
+    items.sort(key=lambda x: -x[0])
+    for ln, sym, kind in items:
+        marker = '/* NEUTRALIZED(%s)' % sym
+        marker_idx = next((k for k, l in enumerate(lines) if marker in l), None)
+        idx = max(0, min(ln - 1, len(lines)))
+        if marker_idx is not None and marker_idx <= idx:
+            print('already %s:%d %s' % (rel, ln, sym))
+            continue
+        if sym in stock:
+            print('manual %s:%d %s (symbol exists in stock kernel)' % (rel, ln, sym))
+            continue
+        ref = lines[idx - 1] if 0 < idx <= len(lines) else ''
+        m2 = re.search(r'\b%s\b' % re.escape(sym), ref)
+        func_like = (kind == 'implicit declaration of function')
+        if m2:
+            func_like = ref[m2.end():].lstrip().startswith('(')
+        define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
+        ins = ['', marker + ': not in stock kernel */']
+        if marker_idx is not None:      # 已有桩但在使用点之后 → 先 #undef 再重定义
+            ins.append('#undef %s' % sym)
+        ins.append(define)
+        lines[idx:idx] = ins
+        print('patched %s:%d %s %s' % (rel, ln, sym, 'function-like' if func_like else 'object-like'))
+    with open(p, 'w', encoding='utf-8', errors='surrogateescape') as fh:
+        fh.write('\n'.join(lines))
 PYEOF
 )" || true
       printf '%s\n' "$out" >> "$LOG"
-      case "$out" in
-        *patched*)
-          fixed=$((fixed+1))
-          echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 插入宏桩)" | tee -a "$LOG" ;;
-        *already*)
-          echo "[repair] NEUTRALIZE-ALREADY $rel:$line ($sym 已插桩，本次不计数)" | tee -a "$LOG" ;;
-        *)
-          echo "[repair] NEUTRALIZE-FAIL $rel:$line ($sym): $out" | tee -a "$LOG" ;;
-      esac
-    done <<< "$UNDECL_RECORDS"
+      printf '%s\n' "$out" | sed 's/^/[repair] /' | tee -a "$LOG" >/dev/null
+      local n_patched
+      n_patched="$(printf '%s\n' "$out" | grep -c '^patched ' || true)"
+      fixed=$((fixed + n_patched))
+    fi
     if [[ "$fixed" -eq 0 ]]; then
       echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
     fi
