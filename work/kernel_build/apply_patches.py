@@ -182,26 +182,6 @@ PATCHES.append({
              '                -Wno-error=unused-private-field\n'),
 })
 
-# ---- v19：只中和根目录的 OplusKernelEnvConfig.mk 不够——有些目录用 ccflags-y 自己 -D 特性宏
-#      （例如 lens/mtk/sub2 又把 OPLUS_FEATURE_CAMERA_COMMON 打开了，导致 g_stAF_DrvList 里那条
-#        BU64253TEAF 记录被编译，而它的函数声明在缺失的头文件里 → 我们的宏桩又把结构体初始化搞坏）。
-#      做法：生成一个强制包含头，把所有 OPLUS/OPPO/ColorOS 特性宏 #undef 掉，
-#            再用 -include 让它进到**每个**翻译单元（命令行的 -D 在处理第一个文件前就生效，
-#            所以 #undef 能覆盖它们）。
-PATCHES.append({
-    'kind': 'create', 'path': 'oplus_feature_off.h',
-    'marker': 'NEUTRALIZED-FLAGS',
-    'text': ('/* NEUTRALIZED-FLAGS: device stock kernel has none of the OPPO/ColorOS features.\n'
-                ' * Force-included into every TU so per-directory -D injections cannot switch them on. */\n'
-                + ''.join('#undef %s\n' % m for m in OPLUS_MACROS)),
-})
-PATCHES.append({
-    'kind': 'append', 'path': 'Makefile',
-    'marker': '# NEUTRALIZED-FEATURE-OFF',
-    'text': ('\n# NEUTRALIZED-FEATURE-OFF: force-include the #undef header into every TU\n'
-             'KBUILD_CFLAGS += -include $(srctree)/oplus_feature_off.h\n'),
-})
-
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
@@ -226,6 +206,46 @@ def neutralize_file(path, note):
     with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
         f.write(body)
     print('[patch] neutralized %s' % path); return 'ok'
+
+
+def do_scan_self_define(patch, src_root):
+    """扫描全树：把"文件自己 #define 某个 OPLUS/OPPO 特性宏"的三行块注释掉。
+
+    典型（drivers/misc/mediatek/lens/mtk/sub2/sub2_lens.c）:
+        #ifndef OPLUS_FEATURE_CAMERA_COMMON
+        #define OPLUS_FEATURE_CAMERA_COMMON
+        #endif
+    特性关闭时，这种自启用会让被裁掉的私有代码重新参与编译。
+    """
+    import re as _re
+    names = patch['macros']
+    pat = _re.compile(
+        r'^[ \t]*#\s*ifndef[ \t]+(' + '|'.join(names) + r')[ \t]*\n'
+        r'[ \t]*#\s*define[ \t]+\1[ \t]*\n'
+        r'[ \t]*#\s*endif[ \t]*$', _re.M)
+    n_files = n_hits = 0
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        dirnames[:] = [d for d in dirnames if d not in ('.git',)]
+        for fn in filenames:
+            if not fn.endswith(('.c', '.h', '.S')):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                with open(full, encoding='utf-8', errors='surrogateescape') as f:
+                    txt = f.read()
+            except OSError:
+                continue
+            if 'NEUTRALIZED-SELF-DEFINE' in txt:
+                continue
+            new_txt, k = pat.subn(lambda m: '/* NEUTRALIZED-SELF-DEFINE %s (feature off) */' % m.group(1), txt)
+            if k:
+                with open(full, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                    f.write(new_txt)
+                n_files += 1
+                n_hits += k
+                print('[patch] self-define x%d %s' % (k, os.path.relpath(full, src_root)))
+    print('[patch] scan_self_define: %d files, %d blocks' % (n_files, n_hits))
+    return 'ok' if n_hits else 'skip'
 
 
 def do_create(patch, full):
@@ -288,6 +308,12 @@ def do_edit(patch, full):
 def main():
     ok = skip = fail = 0
     print('[patch] OPLUS_FEATURES=%s' % OPLUS_FEATURES)
+    if OPLUS_FEATURES == 'off':
+        r = do_scan_self_define({'macros': OPLUS_MACROS}, SRC)
+        if r == 'ok':
+            ok += 1
+        else:
+            skip += 1
     for patch in PATCHES:
         kind = patch['kind']
         if kind == 'glob_neutralize':
