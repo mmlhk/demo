@@ -136,8 +136,19 @@ diff -ruN a/nt36xxxspi/nt36xxx.c b/nt36xxxspi/nt36xxx.c
  	NVT_LOG("novatek,stylus-resol-double=%d\n", ts->stylus_resol_double);
 diff -ruN a/nt36xxxspi/nt36xxx.h b/nt36xxxspi/nt36xxx.h
 --- a/nt36xxxspi/nt36xxx.h	2026-12-20 01:48:27.530428570 +0800
-+++ b/nt36xxxspi/nt36xxx.h	2026-12-20 01:48:58.497154833 +0800
-@@ -96,8 +96,14 @@
++++ b/nt36xxxspi/nt36xxx.h	2026-12-20 02:06:21.525677223 +0800
+@@ -92,12 +92,25 @@
+ //-OAK1911,shenwenbin.wt,ADD,20211228,add penraw node for customer
+ #define NVT_TOUCH_MP 1
+ #define MT_PROTOCOL_B 1
++/* K10 overlay: 首选驱动头里**没有**定义 WAKEUP_GESTURE（上游由板级配置/Kconfig 提供），
++ * 而 oppo 树用 -Werror,-Wundef 编译（第一次 CI 就挂在这 12 个 -Wundef 上）。
++ * 本机 /proc/kallsyms 里没有任何手势相关符号，也没有双击唤醒节点，所以按 0 处理
++ * （不注册手势键、不上报 KEY_POWER 手势）—— 依据设备证据取值，未在真机验证。 */
++#ifndef WAKEUP_GESTURE
++#define WAKEUP_GESTURE 0
++#endif
+ #if WAKEUP_GESTURE
  extern const uint16_t gesture_key_array[];
  #endif
  #define BOOT_UPDATE_FIRMWARE 1
@@ -154,7 +165,7 @@ diff -ruN a/nt36xxxspi/nt36xxx.h b/nt36xxxspi/nt36xxx.h
  #define POINT_DATA_CHECKSUM 1
  #define POINT_DATA_CHECKSUM_LEN 65
  
-@@ -274,6 +280,9 @@
+@@ -274,6 +287,9 @@
  int32_t nvt_check_fw_status(void);
  int32_t nvt_check_spi_dma_tx_info(void);
  int32_t nvt_set_page(uint32_t addr);

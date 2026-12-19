@@ -92,6 +92,13 @@ extern const uint16_t touch_key_array[TOUCH_KEY_NUM];
 //-OAK1911,shenwenbin.wt,ADD,20211228,add penraw node for customer
 #define NVT_TOUCH_MP 1
 #define MT_PROTOCOL_B 1
+/* K10 overlay: 首选驱动头里**没有**定义 WAKEUP_GESTURE（上游由板级配置/Kconfig 提供），
+ * 而 oppo 树用 -Werror,-Wundef 编译（第一次 CI 就挂在这 12 个 -Wundef 上）。
+ * 本机 /proc/kallsyms 里没有任何手势相关符号，也没有双击唤醒节点，所以按 0 处理
+ * （不注册手势键、不上报 KEY_POWER 手势）—— 依据设备证据取值，未在真机验证。 */
+#ifndef WAKEUP_GESTURE
+#define WAKEUP_GESTURE 0
+#endif
 #if WAKEUP_GESTURE
 extern const uint16_t gesture_key_array[];
 #endif
