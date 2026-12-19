@@ -45,6 +45,53 @@ if OPLUS_FEATURES == 'off':
 
 # ---- oppo 树自身的不一致：<linux/proc_fs.h> 被嵌在 #ifdef CONFIG_MTK_FLASHLIGHT_DLPT 里，
 # 而 proc_create_data() 的使用点只被 OPLUS_FEATURE_CAMERA_COMMON 包着。
+# ---- v14：第十七次 run 剩下的 3 个文件 ----
+
+# (a) drivers/misc/Makefile 里 `obj-y += oplus/` 上面那行是 `#ifdef OPLUS_ARCH_EXTEND` ——
+#     **Kbuild Makefile 不认 #ifdef（那是注释）**，所以这行其实是无条件生效的；
+#     于是 OPPO 显示私有件被编进来，而它要的 `struct LCM_PARAMS.PANEL_SERIAL_REG` 是被裁掉的私有扩展。
+if OPLUS_FEATURES == 'off':
+    PATCHES.append({'kind': 'neutralize', 'path': 'drivers/misc/oplus/Makefile',
+                    'note': 'OPPO display private sources need stripped LCM extensions; parent Makefile adds this dir unconditionally'})
+
+# (b) oppo 树自身的头文件/源文件不一致：OPLUS_FEATURE_CAMERA_COMMON 未定义时，
+#     头文件声明的是 6 参（多一个 bool *pool），而 cmdq_helper_ext.c 定义/调用的是 5 参。
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/misc/mediatek/cmdq/v3/cmdq_helper_ext.h',
+    'pattern': (r'#ifndef OPLUS_FEATURE_CAMERA_COMMON\n(?:[^\n]*\n)?'
+                r'void \*cmdq_core_alloc_hw_buffer_clt\(struct device \*dev, size_t size,\n'
+                r'\tdma_addr_t \*dma_handle, const gfp_t flag, enum CMDQ_CLT_ENUM clt,\n'
+                r'\tbool \*pool\);'),
+    'repl': ('#ifndef OPLUS_FEATURE_CAMERA_COMMON\n'
+             'void *cmdq_core_alloc_hw_buffer_clt(struct device *dev, size_t size,\n'
+             '\tdma_addr_t *dma_handle, const gfp_t flag, enum CMDQ_CLT_ENUM clt);'),
+    'probe': 'enum CMDQ_CLT_ENUM clt);\nvoid cmdq_core_free_hw_buffer_clt',
+})
+
+# (c) msdc_cust.c：`cd_ldo_gpio` 只在 CONFIG_OPLUS_FEATURE_SDCARD（原厂没有）下声明，
+#     但使用点没有门控 → 未声明；自动宏桩又会把赋值变成 `0 = ...`（expression is not assignable）。
+#     做法：给出真实变量（初值 -1，非法 GPIO），并把两处 GPIO 写操作去掉。
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/mmc/host/mediatek/ComboA/mt6765/msdc_cust.c',
+    'pattern': r'#ifdef CONFIG_OPLUS_FEATURE_SDCARD\nunsigned int cd_ldo_gpio;\n#endif',
+    'repl': ('/* NEUTRALIZED: stock kernel has no CONFIG_OPLUS_FEATURE_SDCARD, but uses are unguarded */\n'
+             'unsigned int cd_ldo_gpio = -1;'),
+    'probe': 'unsigned int cd_ldo_gpio = -1;',
+})
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/mmc/host/mediatek/ComboA/mt6765/msdc_cust.c',
+    'pattern': r'__gpio_set_value\(cd_ldo_gpio, [01]\);',
+    'repl': '/* NEUTRALIZED: cd-ldo gpio write (no such gpio on this board) */',
+    'count': 0,
+    'probe': 'NEUTRALIZED: cd-ldo gpio write',
+})
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/mmc/host/mediatek/ComboA/mt6765/msdc_cust.c',
+    'pattern': r'gpio_direction_output\(cd_ldo_gpio, 0\);',
+    'repl': '/* NEUTRALIZED: cd-ldo gpio direction (no such gpio on this board) */',
+    'probe': 'NEUTRALIZED: cd-ldo gpio direction',
+})
+
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
@@ -69,6 +116,23 @@ def neutralize_file(path, note):
     with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
         f.write(body)
     print('[patch] neutralized %s' % path); return 'ok'
+
+
+def do_regex(patch, full):
+    """正则替换（count=0 表示全部替换）。已不匹配且替换结果已在文件里 → already。"""
+    import re as _re
+    with open(full, encoding='utf-8', errors='surrogateescape') as f:
+        src = f.read()
+    pat = _re.compile(patch['pattern'], patch.get('flags', 0))
+    if not pat.search(src):
+        probe = patch.get('probe')
+        if probe and probe in src:
+            print('[patch] already %s' % patch['path']); return 'skip'
+        print('[patch] REGEX-NO-MATCH %s' % patch['path']); return 'fail'
+    out, n = pat.subn(patch['repl'], src, count=patch.get('count', 1))
+    with open(full, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(out)
+    print('[patch] applied(regex x%d) %s' % (n, patch['path'])); return 'ok'
 
 
 def do_edit(patch, full):
@@ -105,7 +169,12 @@ def main():
             else:
                 fail += 1
             continue
-        r = neutralize_file(full, patch['note']) if kind == 'neutralize' else do_edit(patch, full)
+        if kind == 'neutralize':
+            r = neutralize_file(full, patch['note'])
+        elif kind == 'regex':
+            r = do_regex(patch, full)
+        else:
+            r = do_edit(patch, full)
         if r == 'ok':
             ok += 1
         elif r == 'skip':
