@@ -391,6 +391,7 @@ build_with_repair() {
       got=""
       if [[ -n "$base" ]]; then
         for ext in c S; do
+          [[ -e "$SRC_DIR/$base.$ext" ]] && continue
           if got="$(donor_fetch "$base.$ext")"; then
             echo "[repair] DONOR-SRC $got" | tee -a "$LOG"
             fixed=$((fixed+1))
@@ -454,7 +455,8 @@ build_with_repair() {
       [[ -f "$SRC_DIR/$rel" ]] || { echo "[repair] SKIP-UNDECL(文件不存在) $rel" | tee -a "$LOG"; continue; }
       kind=identifier
       case "$rest" in *"implicit declaration of function"*) kind=function ;; esac
-      if python3 - "$SRC_DIR/$rel" "$line" "$sym" "$kind" >>"$LOG" 2>&1 <<'PYEOF'
+      local out
+      out="$(python3 - "$SRC_DIR/$rel" "$line" "$sym" "$kind" 2>&1 <<'PYEOF'
 import re, sys
 path, line, sym, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 with open(path, encoding='utf-8', errors='surrogateescape') as f:
@@ -471,7 +473,6 @@ func_like = (kind == 'function')
 if m:
     func_like = text[m.end():].lstrip().startswith('(')
 define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
-# 插在"最后一个 #include 之后"：不会被前面插入的行号漂移影响，也不会和后面头文件里的声明打架
 ins = 0
 for k, l in enumerate(lines):
     if l.lstrip().startswith('#include'):
@@ -481,12 +482,17 @@ with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
     f.write('\n'.join(lines))
 print('patched', 'function-like' if func_like else 'object-like', 'at line', ins + 1)
 PYEOF
-      then
-        fixed=$((fixed+1))
-        echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 在该行上方插入宏桩)" | tee -a "$LOG"
-      else
-        echo "[repair] NEUTRALIZE-FAIL $rel:$line ($sym)" | tee -a "$LOG"
-      fi
+)" || true
+      printf '%s\n' "$out" >> "$LOG"
+      case "$out" in
+        *patched*)
+          fixed=$((fixed+1))
+          echo "[repair] NEUTRALIZE $rel:$line  ($sym 不在原厂内核 → 插入宏桩)" | tee -a "$LOG" ;;
+        *already*)
+          echo "[repair] NEUTRALIZE-ALREADY $rel:$line ($sym 已插桩，本次不计数)" | tee -a "$LOG" ;;
+        *)
+          echo "[repair] NEUTRALIZE-FAIL $rel:$line ($sym): $out" | tee -a "$LOG" ;;
+      esac
     done <<< "$UNDECL_RECORDS"
     if [[ "$fixed" -eq 0 ]]; then
       echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1

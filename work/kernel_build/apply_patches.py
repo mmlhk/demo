@@ -52,13 +52,22 @@ PATCHES.append({
 })
 
 
+C_EXT = ('.h', '.c', '.S', '.s', '.hh', '.hpp')
+
+
 def neutralize_file(path, note):
+    """把文件内容换成一则注释。注释风格按扩展名选：C 源码/头文件必须用 /* */，
+    写成 Makefile 风格的 # 会被 clang 判成 invalid preprocessing directive。"""
     with open(path, encoding='utf-8', errors='surrogateescape') as f:
         s = f.read()
-    if s.lstrip().startswith(NEUTRAL_MARK):
+    if NEUTRAL_MARK in s[:200]:
         print('[patch] already %s' % path); return 'skip'
+    if path.endswith(C_EXT):
+        body = '/* %s: %s */\n/* original content removed by apply_patches.py */\n' % (NEUTRAL_MARK, note)
+    else:
+        body = '# %s: %s\n# original content removed by apply_patches.py\n' % (NEUTRAL_MARK, note)
     with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
-        f.write('%s: %s\n# original content removed by apply_patches.py\n' % (NEUTRAL_MARK, note))
+        f.write(body)
     print('[patch] neutralized %s' % path); return 'ok'
 
 
