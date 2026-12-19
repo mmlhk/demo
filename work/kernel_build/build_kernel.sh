@@ -340,6 +340,17 @@ kconfig_with_repair() {
   done
 }
 
+cleanup_bogus_dirs() {
+  # 早期补桩 bug 会造出"名字叫 Makefile/Kbuild 的目录"，让 make 报 "Is a directory. Stop."
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if rm -rf "$d" 2>>"$LOG"; then
+      echo "[repair] REMOVE-BOGUS-DIR ${d#"$SRC_DIR"/}" | tee -a "$LOG"
+    fi
+  done < <(find "$SRC_DIR" -type d \( -name Makefile -o -name Kbuild \) -prune -print 2>/dev/null)
+}
+
 _build_once() {
   local tmp; tmp="$(mktemp)"
   echo "+ make -C $SRC_DIR -j$JOBS O=$OBJ_DIR ${MAKE_ARGS[*]} $TARGETS" | tee -a "$LOG"
@@ -360,6 +371,7 @@ _build_once() {
 build_with_repair() {
   local tries=0 f d fixed h clean base ext got rec file line rest sym rel
   while :; do
+    cleanup_bogus_dirs
     if _build_once; then return 0; fi
     if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" && -z "$UNDECL_RECORDS" ]]; then
       echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件/未声明符号（见 build.log 尾部）" | tee -a "$LOG" >&2
@@ -386,6 +398,28 @@ build_with_repair() {
       case "$f" in
         *.o) d="$(dirname "$f")"; base="${f%.o}" ;;
         *)   d="${f%/}"; base="" ;;
+      esac
+      # 目标本身就是 Makefile / Kbuild 文件（make 报 "No rule to make target '<dir>/Makefile'"）
+      # —— 必须建成**文件**；早期版本当成目录处理，造出了 "…/Makefile/Makefile"，
+      #    结果 make 报 "<dir>/Makefile: Is a directory. Stop."
+      case "$(basename "$f")" in
+        Makefile|Kbuild)
+          tf="$SRC_DIR/${f%/}"
+          if [[ -d "$tf" ]]; then
+            rm -rf "$tf" 2>>"$LOG" && echo "[repair] REMOVE-BOGUS-DIR ${f%/}" | tee -a "$LOG"
+          fi
+          if [[ ! -f "$tf" ]]; then
+            if got="$(donor_fetch "${f%/}")"; then
+              echo "[repair] DONOR-MAKEFILE $got" | tee -a "$LOG"
+              fixed=$((fixed+1))
+            elif mkdir -p "$(dirname "$tf")" 2>>"$LOG" && : > "$tf" 2>>"$LOG"; then
+              echo "[repair] STUB-MAKEFILE-FILE ${f%/}" | tee -a "$LOG"
+              fixed=$((fixed+1))
+            else
+              echo "[repair] CREATE-FAIL ${f%/}" | tee -a "$LOG"
+            fi
+          fi
+          continue ;;
       esac
       [[ -n "$d" && "$d" != "." ]] || continue
       got=""
