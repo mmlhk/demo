@@ -13,7 +13,7 @@ name: kernel-build push (K10 SELinux permissive, oppo mt6765)
 
 on:
   push:
-    branches: [kernel-oppo-mt6765]
+    branches: [kernel-oppo-mt6765, kernel-touch-overlay]
   workflow_dispatch:
 
 permissions:
@@ -87,6 +87,15 @@ jobs:
           set -euo pipefail
           python3 "$PIPE/apply_patches.py" "${{ github.workspace }}/work/kernel_build/ci_work/src" 2>&1 | tee patch_step.log
 
+      - name: Apply touch driver overlay (NT36523 SPI, host-download)
+        run: |
+          set -euo pipefail
+          SRC_DIR="${{ github.workspace }}/work/kernel_build/ci_work/src" \
+            bash "$PIPE/overlay/touch/apply_overlay.sh" 2>&1 | tee overlay_step.log
+          echo "== 挂载结果 =="
+          tail -n 3 "${{ github.workspace }}/work/kernel_build/ci_work/src/drivers/input/touchscreen/Kconfig"
+          tail -n 2 "${{ github.workspace }}/work/kernel_build/ci_work/src/drivers/input/touchscreen/Makefile"
+
       - name: Build kernel
         id: build
         env:
@@ -118,6 +127,25 @@ jobs:
             nm "$OUT/vmlinux" 2>/dev/null | grep -E 'enforce|selinux_enforcing|selinux_init' || echo '(no match)'
           } > "$OUT/selinux_syms.txt"
           cat "$OUT/selinux_syms.txt"
+
+      - name: Touch overlay evidence
+        if: success() && hashFiles('work/kernel_build/ci_out/vmlinux') != ''
+        run: |
+          set -uo pipefail
+          {
+            echo "# config"
+            grep -n 'TOUCHSCREEN_NT36xxx_HOSTDL_SPI\|TOUCHSCREEN_MTK_JTY_NT36523' "$OUT/config" || echo '(config 里没有该符号)'
+            echo
+            echo "# System.map: nvt_* 符号"
+            SM="$OUT/obj/System.map"
+            if [ -s "$SM" ]; then
+              echo "nvt_ 符号数: $(grep -c ' nvt_' "$SM")"
+              grep -E ' (nvt_update_firmware|nvt_check_spi_dma_tx_info|nvt_bootloader_reset|nvt_read_pid|nvt_set_glove_switch|nvt_ts_probe|nvt_driver_init)$' "$SM" || echo '(关键符号缺失)'
+            else
+              echo "(没有 $SM)"
+            fi
+          } > "$OUT/touch_syms.txt"
+          cat "$OUT/touch_syms.txt"
 
       - name: Repack boot.img
         id: repack
@@ -158,7 +186,7 @@ jobs:
           mkdir -p dist
           for n in kernel.bin Image boot.img config build.log summary.txt verify.txt \
                    repack.log boot_info.txt boot_check.txt boot_manifest.json \
-                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt config_extra_off.txt; do
+                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt config_extra_off.txt touch_syms.txt; do
             f="$OUT/$n"
             [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
           done
@@ -166,6 +194,7 @@ jobs:
           [ -s repair_step.log ] && cp repair_step.log dist/ && echo "collected repair_step.log"
           [ -s donor_step.log ] && cp donor_step.log dist/ && echo "collected donor_step.log"
           [ -s patch_step.log ] && cp patch_step.log dist/ && echo "collected patch_step.log"
+          [ -s overlay_step.log ] && cp overlay_step.log dist/ && echo "collected overlay_step.log"
           {
             echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"

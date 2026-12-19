@@ -1,0 +1,297 @@
+diff -ruN a/nt36xxxspi/Kconfig b/nt36xxxspi/Kconfig
+--- a/nt36xxxspi/Kconfig	2026-12-20 01:48:27.530033247 +0800
++++ b/nt36xxxspi/Kconfig	2026-12-20 01:48:41.741173555 +0800
+@@ -1,11 +1,17 @@
+ #
+-# Novatek NT36xxx SPI touchscreen driver configuration
++# Novatek NT36xxx host-download SPI touchscreen driver (K10 / NT36523 overlay)
+ #
+-config TOUCHSCREEN_NT36XXXSPI
+-	tristate "Novatek NT36xxx SPI driver"
+-	depends on !TOUCHSCREEN_NT36XXX
++# 符号名必须与原厂 .config 一致（CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI=y），
++# 否则 build_kernel.sh 的 "config 收敛"（不允许比原厂多打开开关）会把它关掉。
++# 源码：work/kernel_build/overlay/touch/nt36xxxspi/（首选驱动 JulianDroske/lenovo tbj606f，
++#       另按 K10 的 DT / 固件名做了差异补丁，见 ../CHANGES.diff）。
++#
++config TOUCHSCREEN_NT36xxx_HOSTDL_SPI
++	bool "Novatek NT36xxx host download SPI driver"
++	depends on SPI_MASTER
++	default n
+ 	help
+-	  Say Y here if you have a Novatek NT36xxx no flash touchscreen connected
+-	  to your system by SPI bus.
++	  Say Y here if you have a Novatek NT36xxx no-flash touchscreen connected
++	  to your system by SPI bus (host-download firmware update).
+ 
+ 	  If unsure, say N.
+diff -ruN a/nt36xxxspi/Makefile b/nt36xxxspi/Makefile
+--- a/nt36xxxspi/Makefile	2026-12-20 01:48:27.530096353 +0800
++++ b/nt36xxxspi/Makefile	2026-12-20 01:48:41.781396690 +0800
+@@ -1,9 +1,6 @@
+ #
+-# Makefile for the Novatek NT36xxx touchscreen driver.
++# Makefile for the Novatek NT36xxx SPI touchscreen driver (K10 overlay).
+ #
+-
+-# Each configuration option enables a list of files.
+-
+-obj-$(CONFIG_TOUCHSCREEN_NT36XXXSPI) += nt36xxx_spi.o
+-
+-nt36xxx_spi-$(CONFIG_TOUCHSCREEN_NT36XXXSPI) += nt36xxx.o nt36xxx_fw_update.o nt36xxx_ext_proc.o nt36xxx_mp_ctrlram.o nt36xxx_ext_sysfs.o
++# 内建（bool 符号 + obj-$(...)），不是模块。
++obj-$(CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI) += nt36xxx.o nt36xxx_fw_update.o \
++	nt36xxx_ext_proc.o nt36xxx_mp_ctrlram.o nt36xxx_ext_sysfs.o
+diff -ruN a/nt36xxxspi/nt36xxx.c b/nt36xxxspi/nt36xxx.c
+--- a/nt36xxxspi/nt36xxx.c	2026-12-20 01:48:27.530149644 +0800
++++ b/nt36xxxspi/nt36xxx.c	2026-12-20 01:49:14.513136916 +0800
+@@ -739,11 +739,18 @@
+ 	NVT_LOG("fw_ver=0x%02X, fw_type=0x%02X, PID=0x%04X\n", ts->fw_ver, buf[14], ts->nvt_pid);
+ 
+ 	//+Bug697290 ,shenwenbin.wt,ADD,20211021,add TP hardware info
+-	snprintf(firmware_ver,HARDWARE_MAX_ITEM_LONGTH,"NT36523-W,VND:TM,FW:0x%02x", ts->fw_ver);
++	//K10 overlay: 首选驱动里硬编码的是 "NT36523-W,VND:TM"（联想平板的模组），本机是
++	//NT36523 + panda1036 面板（LCM: jty_nt36523_hs_panda_jty_fhd_45pin_1036）。
++	//厂商串未在设备上取到，这里只按已核实的信息改写，**属改写/部分猜测**。
++	snprintf(firmware_ver,HARDWARE_MAX_ITEM_LONGTH,"NT36523,PANDA1036,FW:0x%02x", ts->fw_ver);
+ 	NVT_LOG("TP_name = %s\n", firmware_ver);
+ 	hardwareinfo_set_prop(HARDWARE_TP,firmware_ver);
+ 	//-Bug697290 ,shenwenbin.wt,ADD,20211021,add TP hardware info
+ 
++	//K10 overlay: 设备上有 nvt_read_pid 符号（参考实现：MKNZ-OSS NT36xxx_HOSTDL_SPI）。
++	//从 EVENT_MAP_PROJECTID 再读一次 PID，与 MKNZ 版行为一致。
++	nvt_read_pid();
++
+ 	ret = 0;
+ out:
+ 
+@@ -751,6 +758,54 @@
+ }
+ 
+ /*******************************************************
++Description:
++	Novatek touchscreen get novatek project id information
++	function. (K10 overlay：移植自 MKNZ-OSS NT36xxx_HOSTDL_SPI/nt36xxx.c)
++
++return:
++	Executive outcomes. 0---success. -1---fail.
++*******************************************************/
++int32_t nvt_read_pid(void)
++{
++	uint8_t buf[4] = {0};
++
++	//---set xdata index to EVENT BUF ADDR---
++	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_PROJECTID);
++
++	//---read project id---
++	buf[0] = EVENT_MAP_PROJECTID;
++	buf[1] = 0x00;
++	buf[2] = 0x00;
++	CTP_SPI_READ(ts->client, buf, 3);
++
++	ts->nvt_pid = (buf[2] << 8) + buf[1];
++
++	//---set xdata index to EVENT BUF ADDR---
++	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++
++	NVT_LOG("PID=%04X\n", ts->nvt_pid);
++
++	return 0;
++}
++
++/*******************************************************
++Description:
++	Vendor glove-mode switch (K10 overlay).
++
++	本机 /proc/kallsyms 里有 nvt_set_glove_switch，但**所有候选源码里都没有**这个函数，
++	它的寄存器/命令语义未知。这里只留一个**空实现**（不做任何 SPI 写、不猜命令字），
++	仅保证符号存在且类型自洽；真要用手套模式必须先拿到厂商补丁或寄存器文档。
++
++return:
++	-EOPNOTSUPP --- 未实现。
++*******************************************************/
++int32_t nvt_set_glove_switch(uint8_t enable)
++{
++	NVT_ERR("glove switch not implemented (enable=%d), no vendor reference available\n", enable);
++	return -EOPNOTSUPP;
++}
++
++/*******************************************************
+   Create Device Node (Proc Entry)
+ *******************************************************/
+ #if NVT_TOUCH_PROC
+@@ -1177,8 +1232,11 @@
+ 	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
+ 	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
+ 
+-	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
+-	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
++	/* K10 overlay: 本机 DT 给的是 `novatek,wgp-stylus`（空 bool），没有 `novatek,pen-support`。
++	 * 两者都认：有 wgp-stylus 也视为支持手写笔。 */
++	ts->pen_support = of_property_read_bool(np, "novatek,pen-support") ||
++			  of_property_read_bool(np, "novatek,wgp-stylus");
++	NVT_LOG("novatek,pen-support|wgp-stylus=%d\n", ts->pen_support);
+ 
+ 	ts->stylus_resol_double = of_property_read_bool(np, "novatek,stylus-resol-double");
+ 	NVT_LOG("novatek,stylus-resol-double=%d\n", ts->stylus_resol_double);
+diff -ruN a/nt36xxxspi/nt36xxx.h b/nt36xxxspi/nt36xxx.h
+--- a/nt36xxxspi/nt36xxx.h	2026-12-20 01:48:27.530428570 +0800
++++ b/nt36xxxspi/nt36xxx.h	2026-12-20 01:48:58.497154833 +0800
+@@ -96,8 +96,14 @@
+ extern const uint16_t gesture_key_array[];
+ #endif
+ #define BOOT_UPDATE_FIRMWARE 1
+-#define BOOT_UPDATE_FIRMWARE_NAME "novatek_ts_fw.bin"
+-#define MP_UPDATE_FIRMWARE_NAME   "novatek_ts_mp.bin"
++/* K10 overlay: 本机固件文件是 /vendor/firmware/NT36523_panda1036_0x01_20210728.bin
++ * （196608 B）。oppo 树的 drivers/base/firmware_loader/main.c fw_path[] 里含 "/vendor/firmware"，
++ * 所以 request_firmware() 用裸文件名即可命中。 */
++#define BOOT_UPDATE_FIRMWARE_NAME "NT36523_panda1036_0x01_20210728.bin"
++/* K10 overlay: 本机**没有** MP 固件文件，MP 自检流程里的 "Download MP FW" 关掉（见
++ * nt36xxx_mp_ctrlram.c 的 NVT_MP_FW_UPDATE）。名字仅作占位/日志。 */
++#define MP_UPDATE_FIRMWARE_NAME   "NT36523_panda1036_mp.bin"
++#define NVT_MP_FW_UPDATE 0
+ #define POINT_DATA_CHECKSUM 1
+ #define POINT_DATA_CHECKSUM_LEN 65
+ 
+@@ -274,6 +280,9 @@
+ int32_t nvt_check_fw_status(void);
+ int32_t nvt_check_spi_dma_tx_info(void);
+ int32_t nvt_set_page(uint32_t addr);
++/* K10 overlay: 设备上多出来的两个符号 */
++int32_t nvt_read_pid(void);                       /* 移植自 MKNZ-OSS NT36xxx_HOSTDL_SPI */
++int32_t nvt_set_glove_switch(uint8_t enable);     /* 厂商手套模式补丁：语义未知，仅留空实现 */
+ int32_t nvt_write_addr(uint32_t addr, uint8_t data);
+ #if NVT_TOUCH_ESD_PROTECT
+ extern void nvt_esd_check_enable(uint8_t enable);
+diff -ruN a/nt36xxxspi/nt36xxx_mp_ctrlram.c b/nt36xxxspi/nt36xxx_mp_ctrlram.c
+--- a/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:48:27.530532457 +0800
++++ b/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:51:34.692504274 +0800
+@@ -19,6 +19,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/string.h>	/* K10 overlay: strncmp() in the MP criteria lookup */
+ //+bug697279,shenwenbin.wt,MOD,20211022,bringup selftest function	
+ #include <linux/time.h>	
+ #include <linux/rtc.h>	
+@@ -132,6 +133,40 @@
+ 
+ /*******************************************************
+ Description:
++	K10 overlay —— 判定"DT 里是否给了 MP criteria"。
++
++	首选驱动只认 `novatek,mp-support-dt`；本机 DT 没有这个属性，但有子节点
++	`novatek-mp-criteria-nvtpid@0`（32x50 通道，含 PenTip/PenRing 上下限）。
++	所以：有 `novatek,mp-support-dt` **或** 存在 `novatek-mp-criteria-*` 子节点，都算给了。
++
++return:
++	true --- DT 里有 criteria；false --- 用驱动内置默认值。
++*******************************************************/
++static bool nvt_mp_dt_criteria_available(struct device_node *np)
++{
++	struct device_node *child = NULL;
++	bool found = false;
++
++	if (of_property_read_bool(np, "novatek,mp-support-dt"))
++		return true;
++
++	for_each_child_of_node(np, child) {
++		if (!strncmp(child->name, "novatek-mp-criteria", 19)) {
++			found = true;
++			break;
++		}
++	}
++	if (child) {
++		if (found)
++			NVT_LOG("found mp criteria child node '%s' (no novatek,mp-support-dt)\n", child->name);
++		of_node_put(child);
++	}
++
++	return found;
++}
++
++/*******************************************************
++Description:
+ 	Novatek touchscreen allocate buffer for mp selftest.
+ 
+ return:
+@@ -1813,7 +1848,11 @@
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+ 
+ 	//---Download MP FW---
++#if NVT_MP_FW_UPDATE
+ 	nvt_update_firmware(MP_UPDATE_FIRMWARE_NAME);
++#else
++	NVT_LOG("skip MP FW download (K10: no MP firmware file on device)\n");
++#endif
+ 
+ 	if (nvt_get_fw_info()) {
+ 		mutex_unlock(&ts->lock);
+@@ -1824,7 +1863,7 @@
+ 	fw_ver = ts->fw_ver;
+ 
+ 	/* Parsing criteria from dts */
+-	if(of_property_read_bool(np, "novatek,mp-support-dt")) {
++	if (nvt_mp_dt_criteria_available(np)) {
+ 		/*
+ 		 * Parsing Criteria by Novatek PID
+ 		 * The string rule is "novatek-mp-criteria-<nvt_pid>"
+@@ -1843,7 +1882,7 @@
+ 			return -EINVAL;
+ 		}
+ 	} else {
+-		NVT_LOG("Not found novatek,mp-support-dt, use default setting\n");
++		NVT_LOG("no novatek,mp-support-dt and no novatek-mp-criteria-* child, use default setting\n");
+ 		//---Print Test Criteria---
+ 		nvt_print_criteria();
+ 	}
+@@ -2068,7 +2107,11 @@
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+ 	
+ 		//---Download MP FW---
++#if NVT_MP_FW_UPDATE
+ 	nvt_update_firmware(MP_UPDATE_FIRMWARE_NAME);
++#else
++	NVT_LOG("skip MP FW download (K10: no MP firmware file on device)\n");
++#endif
+ 	
+ 	if (nvt_get_fw_info()) {
+ 		mutex_unlock(&ts->lock);
+@@ -2079,7 +2122,7 @@
+ 	fw_ver = ts->fw_ver;
+ 	
+ 	/* Parsing criteria from dts */
+-	if(of_property_read_bool(np, "novatek,mp-support-dt")) {
++	if (nvt_mp_dt_criteria_available(np)) {
+ 		/*
+ 		* Parsing Criteria by Novatek PID
+ 		* The string rule is "novatek-mp-criteria-<nvt_pid>"
+@@ -2098,7 +2141,7 @@
+ 			return -EINVAL;
+ 		}
+ 	} else {
+-		NVT_LOG("Not found novatek,mp-support-dt, use default setting\n");
++		NVT_LOG("no novatek,mp-support-dt and no novatek-mp-criteria-* child, use default setting\n");
+ 		//---Print Test Criteria---
+ 		nvt_print_criteria();
+ 	}
+@@ -2463,6 +2506,18 @@
+ 		}
+ 	}
+ 	if (child == NULL) {
++		/* K10 overlay: 本机子节点叫 novatek-mp-criteria-nvtpid@0，不是
++		 * "novatek-mp-criteria-<PID>"。按节点名前缀再找一次；两个都认。 */
++		for_each_child_of_node(root, child) {
++			if (!strncmp(child->name, "novatek-mp-criteria", 19)) {
++				NVT_LOG("found mp criteria child node by name '%s' (compat '%s' not found)\n",
++					child->name, node_compatible);
++				np = child;
++				break;
++			}
++		}
++	}
++	if (child == NULL) {
+ 		NVT_ERR("Not found compatible node %s!\n", node_compatible);
+ 		return -1;
+ 	}

@@ -1,0 +1,17 @@
+#
+# Novatek NT36xxx host-download SPI touchscreen driver (K10 / NT36523 overlay)
+#
+# 符号名必须与原厂 .config 一致（CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI=y），
+# 否则 build_kernel.sh 的 "config 收敛"（不允许比原厂多打开开关）会把它关掉。
+# 源码：work/kernel_build/overlay/touch/nt36xxxspi/（首选驱动 JulianDroske/lenovo tbj606f，
+#       另按 K10 的 DT / 固件名做了差异补丁，见 ../CHANGES.diff）。
+#
+config TOUCHSCREEN_NT36xxx_HOSTDL_SPI
+	bool "Novatek NT36xxx host download SPI driver"
+	depends on SPI_MASTER
+	default n
+	help
+	  Say Y here if you have a Novatek NT36xxx no-flash touchscreen connected
+	  to your system by SPI bus (host-download firmware update).
+
+	  If unsure, say N.
