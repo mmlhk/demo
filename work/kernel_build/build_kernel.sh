@@ -375,8 +375,14 @@ build_with_repair() {
     # ---- 缺失目标：先拉捐赠树真实源文件/Makefile，拉不到才建空桩 ----
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
-      f="${f#"$OBJ_DIR"/}"; f="${f#./}"
-      case "$f" in *'$'*|*'..'*|/*) echo "[repair] SKIP $f" | tee -a "$LOG"; continue ;; esac
+      case "$f" in
+        "$SRC_DIR"/*) f="${f#"$SRC_DIR"/}" ;;
+        "$OBJ_DIR"/*) f="${f#"$OBJ_DIR"/}" ;;
+        /*) echo "[repair] SKIP(树外绝对路径) $f" | tee -a "$LOG"; continue ;;
+      esac
+      f="${f#./}"
+      f="$(python3 -c 'import os,sys; print(os.path.normpath(sys.argv[1]))' "$f" 2>/dev/null || printf '%s' "$f")"
+      case "$f" in *'$'*|/*|..*|*..*) echo "[repair] SKIP $f" | tee -a "$LOG"; continue ;; esac
       case "$f" in
         *.o) d="$(dirname "$f")"; base="${f%.o}" ;;
         *)   d="${f%/}"; base="" ;;
@@ -453,22 +459,27 @@ import re, sys
 path, line, sym, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 with open(path, encoding='utf-8', errors='surrogateescape') as f:
     lines = f.read().split('\n')
-i = line - 1
-if not (0 <= i < len(lines)):
-    print('out-of-range'); sys.exit(1)
 marker = '/* NEUTRALIZED(%s)' % sym
 if any(marker in l for l in lines):
     print('already'); sys.exit(0)
+i = line - 1
+if not (0 <= i < len(lines)):
+    print('out-of-range'); sys.exit(1)
 text = lines[i]
 m = re.search(r'\b%s\b' % re.escape(sym), text)
 func_like = (kind == 'function')
 if m:
     func_like = text[m.end():].lstrip().startswith('(')
 define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
-lines[i:i] = ['/* NEUTRALIZED(%s): not in stock kernel */' % sym, define]
+# 插在"最后一个 #include 之后"：不会被前面插入的行号漂移影响，也不会和后面头文件里的声明打架
+ins = 0
+for k, l in enumerate(lines):
+    if l.lstrip().startswith('#include'):
+        ins = k + 1
+lines[ins:ins] = ['', marker + ': not in stock kernel */', define]
 with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
     f.write('\n'.join(lines))
-print('patched', 'function-like' if func_like else 'object-like')
+print('patched', 'function-like' if func_like else 'object-like', 'at line', ins + 1)
 PYEOF
       then
         fixed=$((fixed+1))
