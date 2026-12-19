@@ -490,22 +490,56 @@ for fpath, items in by_file.items():
     items.sort(key=lambda x: -x[0])
     for ln, sym, kind in items:
         marker = '/* NEUTRALIZED(%s)' % sym
+        sym_pat = re.compile(r'\b%s\b' % re.escape(sym))
         marker_idx = next((k for k, l in enumerate(lines) if marker in l), None)
         idx = max(0, min(ln - 1, len(lines)))
-        if marker_idx is not None and marker_idx <= idx:
+        ref = lines[idx - 1] if 0 < idx <= len(lines) else ''
+        m2 = sym_pat.search(ref)
+        func_like = (kind == 'implicit declaration of function')
+        if m2:
+            func_like = ref[m2.end():].lstrip().startswith('(')
+        # 该符号在本文件里是否被**赋值**（左值）？是的话不能用 `#define X 0`（会变成 0 = …），
+        # 必须声明成真正的变量。
+        lvalue = any(re.search(r'\b%s\b\s*(\[[^\]]*\])?\s*=(?!=)' % re.escape(sym), l)
+                     for l in lines)
+        if marker_idx is not None and marker_idx <= idx and not lvalue:
             print('already %s:%d %s' % (rel, ln, sym))
             continue
         if sym in stock:
             print('manual %s:%d %s (symbol exists in stock kernel)' % (rel, ln, sym))
             continue
-        ref = lines[idx - 1] if 0 < idx <= len(lines) else ''
-        m2 = re.search(r'\b%s\b' % re.escape(sym), ref)
-        func_like = (kind == 'implicit declaration of function')
-        if m2:
-            func_like = ref[m2.end():].lstrip().startswith('(')
-        define = '#define %s(...) 0' % sym if func_like else '#define %s 0' % sym
+        if lvalue:
+            if re.search(r'^\s*(static\s+)?(long|int|unsigned)\s+%s\s*;' % re.escape(sym), '\n'.join(lines), re.M):
+                print('already %s:%d %s (variable already declared)' % (rel, ln, sym))
+                continue
+            # 清掉之前可能插过的宏桩（同一轮里早先插入的）
+            if marker_idx is not None:
+                keep = []
+                for l in lines:
+                    if marker in l or re.match(r'^\s*#\s*(define|undef)\s+%s\b' % re.escape(sym), l):
+                        continue
+                    keep.append(l)
+                lines = keep
+            decl = ['/* NEUTRALIZED(%s): not in stock kernel; declared as a variable (assigned in this file) */'
+                    % sym, 'static long %s;' % sym, '']
+            lines[0:0] = decl
+            print('patched %s:%d %s variable' % (rel, ln, sym))
+            continue
+        if marker_idx is not None and marker_idx <= idx:
+            print('already %s:%d %s' % (rel, ln, sym))
+            continue
+        if func_like:
+            define = '#define %s(...) 0' % sym
+        else:
+            orig = None
+            for l in lines:
+                mm = re.match(r'^\s*#\s*define\s+%s\s+(\S+)\s*$' % re.escape(sym), l)
+                if mm:
+                    orig = mm.group(1)
+                    break
+            define = '#define %s %s' % (sym, orig) if orig else '#define %s 0' % sym
         ins = ['', marker + ': not in stock kernel */']
-        if marker_idx is not None:      # 已有桩但在使用点之后 → 先 #undef 再重定义
+        if marker_idx is not None:
             ins.append('#undef %s' % sym)
         ins.append(define)
         lines[idx:idx] = ins
