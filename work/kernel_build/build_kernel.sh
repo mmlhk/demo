@@ -605,22 +605,22 @@ PYEOF
       local s
       while IFS= read -r s; do
         [[ -n "$s" ]] || continue
-        if grep -qE "^long ${s}\(void\)" "$stub"; then
+        if grep -qE "long ${s}\(void\)" "$stub"; then
           echo "[repair] LINK-STUB-ALREADY $s" | tee -a "$LOG"; continue
         fi
-        printf 'long %s(void) { return 0; }\n' "$s" >> "$stub"
+        printf '__attribute__((aligned(8))) long %s(void) { return 0; }\n' "$s" >> "$stub"
         fixed=$((fixed+1))
         echo "[repair] LINK-STUB $s" | tee -a "$LOG"
       done <<< "$UNDEF_SYMS"
       while IFS= read -r s; do
         [[ -n "$s" ]] || continue
-        if grep -qE "^long ${s}\(void\)" "$stub"; then
+        if grep -qE "long ${s}\(void\)" "$stub"; then
           python3 - "$stub" "$s" <<'PYEOF'
 import re, sys
 p, sym = sys.argv[1], sys.argv[2]
 with open(p, encoding='utf-8', errors='surrogateescape') as f:
     lines = f.read().split('\n')
-out = [l for l in lines if not re.match(r'^long %s\(void\)' % re.escape(sym), l)]
+out = [l for l in lines if not re.search(r'long %s\(void\)' % re.escape(sym), l)]
 with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
     f.write('\n'.join(out))
 PYEOF
