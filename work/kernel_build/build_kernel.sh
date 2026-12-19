@@ -114,6 +114,16 @@ else
   note "SKIP_FETCH=1，使用已有源码 $SRC_DIR"
 fi
 [[ -f "$SRC_DIR/Makefile" ]] || { echo "$SRC_DIR 不像内核源码树" >&2; exit 2; }
+# 去掉 .git：scripts/setlocalversion 在"是 git 仓库且 LOCALVERSION 为空、LOCALVERSION_AUTO=n"时
+# 会给版本号追加 "+"（我们编出来是 4.19.127+，原厂是 4.19.127）。
+# vermagic 必须逐字一致，否则 /vendor/lib/modules 里的树外模块全部 ENOEXEC。
+if [[ -d "$SRC_DIR/.git" ]]; then
+  if mv "$SRC_DIR/.git" "$SRC_DIR/.git.disabled" 2>>"$LOG"; then
+    note "已把 .git 移走（避免 UTS 变成 4.19.127+）"
+  else
+    note "!! 无法移走 .git，UTS 可能带 + 后缀"
+  fi
+fi
 KVER="$(sed -n 's/^VERSION *= *//p;s/^PATCHLEVEL *= *//p;s/^SUBLEVEL *= *//p' "$SRC_DIR/Makefile" | head -3 | tr '\n' '.' | sed 's/\.$//')"
 note "源码树版本: $KVER"
 
