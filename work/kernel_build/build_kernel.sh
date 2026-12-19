@@ -549,6 +549,31 @@ else
 fi
 kconfig_with_repair olddefconfig
 
+# --- config 收敛：除 SELinux 相关项外，不允许比原厂 config 多打开任何开关 ---
+# 原因：捐赠树/补桩带回来的 Kconfig 里有一批 `default y` 的厂商私有项（例如
+#   CONFIG_PHYSICAL_ANTI_FRAGMENTATION / CONFIG_VIRTUAL_RESERVE_MEMORY），
+#   它们的源码依赖被裁掉的私有结构体成员（mm_struct.reserve_vma、zone.zone_label …），
+#   而**原厂 config 里根本没有这些开关**。原则：我们的 .config 只能比原厂多出 SELinux 那几项。
+if [[ -f "$STOCK_CONFIG" ]]; then
+  pass=0
+  while [[ $pass -lt 6 ]]; do
+    pass=$((pass+1))
+    stock_on="$(grep -E '^CONFIG_[A-Za-z0-9_]+=(y|m)$' "$STOCK_CONFIG" | sed 's/=.*//' | sort -u)"
+    our_on="$(grep -E '^CONFIG_[A-Za-z0-9_]+=(y|m)$' "$OBJ_DIR/.config" | sed 's/=.*//' | sort -u)"
+    extra="$(comm -13 <(printf '%s\n' "$stock_on") <(printf '%s\n' "$our_on") \
+             | grep -v -E '^CONFIG_(SECURITY_SELINUX_DEVELOP|SECURITY_SELINUX_BOOTPARAM|IKCONFIG|IKCONFIG_PROC)$' || true)"
+    [[ -n "$extra" ]] || { note "config 收敛完成（第 $pass 轮检查）"; break; }
+    n_extra="$(printf '%s\n' "$extra" | wc -l)"
+    note "config 收敛第 $pass 轮：关掉原厂没有的开关 $n_extra 个"
+    printf '%s\n' "$extra" | sed 's/^/# /' >> "$OUT_DIR/config_extra_off.txt"
+    {
+      echo ""
+      printf '# %s is not set\n' $extra
+    } >> "$OBJ_DIR/.config"
+    kconfig_with_repair olddefconfig
+  done
+fi
+
 # --- config 硬校验：缺任何一项都别往下编 ---
 check_cfg() {
   local want="$1" file="$OBJ_DIR/.config"

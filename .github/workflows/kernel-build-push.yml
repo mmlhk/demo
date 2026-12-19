@@ -158,7 +158,7 @@ jobs:
           mkdir -p dist
           for n in kernel.bin Image boot.img config build.log summary.txt verify.txt \
                    repack.log boot_info.txt boot_check.txt boot_manifest.json \
-                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt; do
+                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt config_extra_off.txt; do
             f="$OUT/$n"
             [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
           done
