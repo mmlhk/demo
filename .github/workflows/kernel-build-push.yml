@@ -13,7 +13,7 @@ name: kernel-build push (K10 SELinux permissive, oppo mt6765)
 
 on:
   push:
-    branches: [kernel-oppo-mt6765]
+    branches: [kernel-oppo-mt6765, kernel-panel-overlay]
   workflow_dispatch:
 
 permissions:
@@ -87,6 +87,14 @@ jobs:
           set -euo pipefail
           python3 "$PIPE/apply_patches.py" "${{ github.workspace }}/work/kernel_build/ci_work/src" 2>&1 | tee patch_step.log
 
+      # 面板驱动 overlay：必须放在 apply_patches 之后（它会把"列表不能为空"的断言注释掉，
+      # 我们在这里把断言恢复），build_kernel.sh 之前（否则 build 的自动补桩会先造一个空 Makefile）。
+      - name: Apply panel overlay (reconstructed stock LCM driver)
+        run: |
+          set -euo pipefail
+          python3 "$PIPE/overlay/panel/apply_panel_overlay.py" \
+            "${{ github.workspace }}/work/kernel_build/ci_work/src" 2>&1 | tee panel_step.log
+
       - name: Build kernel
         id: build
         env:
@@ -118,6 +126,40 @@ jobs:
             nm "$OUT/vmlinux" 2>/dev/null | grep -E 'enforce|selinux_enforcing|selinux_init' || echo '(no match)'
           } > "$OUT/selinux_syms.txt"
           cat "$OUT/selinux_syms.txt"
+
+      - name: Panel driver evidence
+        if: success() && hashFiles('work/kernel_build/ci_out/vmlinux') != ''
+        run: |
+          set -uo pipefail
+          NAME=jty_nt36523_hs_panda_jty_fhd_45pin_1036
+          V="$OUT/vmlinux"
+          {
+            echo "# panel driver evidence (run ${{ github.run_id }})"
+            echo
+            echo "## 1) 面板名字串在内核里出现的次数（>=1 即编入）"
+            strings -a "$V" | grep -c "^${NAME}$" || true
+            echo
+            echo "## 2) 面板驱动相关符号（nm，含 static 本地符号）"
+            nm "$V" 2>/dev/null | grep -E "jty_nt36523|lcm_get_params|lcm_init_lcm|lcm_init_power|lcm_suspend_power|lcm_resume_power|lcm_set_util_funcs|lcm_suspend$|lcm_resume$|push_table|lcm_set_gpio_output|lcm_pinctrl" || echo '(no match)'
+            echo
+            echo "## 3) lcm_driver_list / lcm_count（列表非空证明）"
+            nm -S "$V" 2>/dev/null | grep -E " (lcm_driver_list|lcm_count)$" || echo '(no match)'
+            echo "lcm_count 的值（.data 里的小端 u32）："
+            A=$(nm "$V" 2>/dev/null | awk '$3=="lcm_count"{print $1}' | head -1)
+            if [ -n "$A" ]; then
+              E=$(printf '0x%x' $(( 0x$A + 4 )))
+              objdump -s --start-address=0x$A --stop-address=$E "$V" 2>/dev/null | tail -3
+            else
+              echo '(lcm_count 符号不存在)'
+            fi
+            echo
+            echo "## 4) 驱动对象是否被引用（lcm_driver_list 里指向它的指针）"
+            echo "由 §3 的 lcm_driver_list 大小（=条目数*8）与 lcm_count 共同确认"
+            echo
+            echo "## 5) System.map 里的同名符号"
+            grep -E "jty_nt36523|push_table|lcm_init_lcm" "$OUT/System.map" 2>/dev/null || echo '(System.map 不可用或无匹配)'
+          } > "$OUT/panel_evidence.txt"
+          cat "$OUT/panel_evidence.txt"
 
       - name: Repack boot.img
         id: repack
@@ -158,7 +200,8 @@ jobs:
           mkdir -p dist
           for n in kernel.bin Image boot.img config build.log summary.txt verify.txt \
                    repack.log boot_info.txt boot_check.txt boot_manifest.json \
-                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt config_extra_off.txt; do
+                   selinux_syms.txt gcc_inline_fix.txt repair.txt donor.txt config_extra_off.txt \
+                   panel_evidence.txt; do
             f="$OUT/$n"
             [ -s "$f" ] && cp "$f" dist/ && echo "collected $f ($(stat -c%s "$f") B)"
           done
@@ -166,6 +209,7 @@ jobs:
           [ -s repair_step.log ] && cp repair_step.log dist/ && echo "collected repair_step.log"
           [ -s donor_step.log ] && cp donor_step.log dist/ && echo "collected donor_step.log"
           [ -s patch_step.log ] && cp patch_step.log dist/ && echo "collected patch_step.log"
+          [ -s panel_step.log ] && cp panel_step.log dist/ && echo "collected panel_step.log"
           {
             echo "run        : ${{ github.run_id }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
             echo "kernel     : https://github.com/oppo-source/android_kernel_oppo_mt6765.git@oppo/mt6765_r_11.1.4_a16"
