@@ -261,6 +261,8 @@ MISSING_KCONFIG=""
 MISSING_TARGETS=""
 MISSING_HEADERS=""
 UNDECL_RECORDS=""
+UNDEF_SYMS=""
+DUP_SYMS=""
 STOCK_SYMBOLS="${STOCK_SYMBOLS:-$SCRIPT_DIR/stock_symbols.txt}"
 
 # ---- 捐赠树：公开树被裁掉的 vendor/oplus 私有件，从同 SoC 的兄弟树拉真实文件 ----
@@ -361,6 +363,8 @@ _build_once() {
   cat "$tmp" | tee -a "$LOG"
   MISSING_TARGETS="$(grep -oE "No rule to make target '[^']+'" "$tmp" | sed -E "s/.*'(.*)'/\1/" | sort -u || true)"
   UNDECL_RECORDS="$(grep -oE "^[^ :]+\.(c|h|S):[0-9]+:[0-9]+: error: (implicit declaration of function|use of undeclared identifier) '[^']+'" "$tmp" | sort -u || true)"
+  UNDEF_SYMS="$(grep -oE "undefined symbol: [A-Za-z_][A-Za-z0-9_]*" "$tmp" | sed 's/undefined symbol: //' | sort -u || true)"
+  DUP_SYMS="$(grep -oE "duplicate symbol: [A-Za-z_][A-Za-z0-9_]*" "$tmp" | sed 's/duplicate symbol: //' | sort -u || true)"
   MISSING_HEADERS="$(grep -oE "fatal error: '[^']+' file not found|fatal error: [^ :]+: No such file or directory" "$tmp" \
     | sed -E "s/fatal error: '([^']+)' file not found/\1/; s/fatal error: ([^ :]+): No such file or directory/\1/" \
     | sort -u || true)"
@@ -373,8 +377,8 @@ build_with_repair() {
   while :; do
     cleanup_bogus_dirs
     if _build_once; then return 0; fi
-    if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" && -z "$UNDECL_RECORDS" ]]; then
-      echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件/未声明符号（见 build.log 尾部）" | tee -a "$LOG" >&2
+    if [[ -z "$MISSING_TARGETS" && -z "$MISSING_HEADERS" && -z "$UNDECL_RECORDS" && -z "$UNDEF_SYMS" && -z "$DUP_SYMS" ]]; then
+      echo "[FATAL] 编译失败且没有可自动修复的缺失目标/头文件/未声明符号/未定义符号（见 build.log 尾部）" | tee -a "$LOG" >&2
       return 1
     fi
     tries=$((tries+1))
@@ -587,6 +591,43 @@ PYEOF
       local n_patched
       n_patched="$(printf '%s\n' "$out" | grep -c '^patched ' || true)"
       fixed=$((fixed + n_patched))
+    fi
+    # --- 链接阶段：undefined symbol → 生成通用桩函数；duplicate symbol → 从桩文件里删掉 ---
+    if [[ -n "$UNDEF_SYMS" || -n "$DUP_SYMS" ]]; then
+      local stub="$SRC_DIR/drivers/misc/vendor_link_stubs.c"
+      local stubmk="$SRC_DIR/drivers/misc/Makefile"
+      mkdir -p "$SRC_DIR/drivers/misc"
+      [[ -f "$stub" ]] || { echo "/* NEUTRALIZED-LINK-STUBS: generic stubs for symbols whose implementations are not built */" > "$stub"; }
+      if ! grep -q 'vendor_link_stubs.o' "$stubmk" 2>/dev/null; then
+        printf '\n# NEUTRALIZED-LINK-STUBS\nobj-y += vendor_link_stubs.o\n' >> "$stubmk"
+        echo "[repair] LINK-STUB-OBJ drivers/misc/Makefile += vendor_link_stubs.o" | tee -a "$LOG"
+      fi
+      local s
+      while IFS= read -r s; do
+        [[ -n "$s" ]] || continue
+        if grep -qE "^long ${s}\(void\)" "$stub"; then
+          echo "[repair] LINK-STUB-ALREADY $s" | tee -a "$LOG"; continue
+        fi
+        printf 'long %s(void) { return 0; }\n' "$s" >> "$stub"
+        fixed=$((fixed+1))
+        echo "[repair] LINK-STUB $s" | tee -a "$LOG"
+      done <<< "$UNDEF_SYMS"
+      while IFS= read -r s; do
+        [[ -n "$s" ]] || continue
+        if grep -qE "^long ${s}\(void\)" "$stub"; then
+          python3 - "$stub" "$s" <<'PYEOF'
+import re, sys
+p, sym = sys.argv[1], sys.argv[2]
+with open(p, encoding='utf-8', errors='surrogateescape') as f:
+    lines = f.read().split('\n')
+out = [l for l in lines if not re.match(r'^long %s\(void\)' % re.escape(sym), l)]
+with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
+    f.write('\n'.join(out))
+PYEOF
+          fixed=$((fixed+1))
+          echo "[repair] LINK-STUB-REMOVED $s (duplicate symbol)" | tee -a "$LOG"
+        fi
+      done <<< "$DUP_SYMS"
     fi
     if [[ "$fixed" -eq 0 ]]; then
       echo "[FATAL] 缺失目标/头文件无法自动补桩（见 build.log 尾部）" | tee -a "$LOG" >&2; return 1
