@@ -92,6 +92,18 @@ PATCHES.append({
     'probe': 'NEUTRALIZED: cd-ldo gpio direction',
 })
 
+# ---- v17：本机 ODM 面板驱动（jty_nt36523_hs_panda_jty_fhd_45pin_1036）在所有公开树里都没有源码，
+#      于是 mt65xx_lcm_list.c 里的 lcm_driver_list[] 是**空的**，而它后面有一句编译期断言
+#      `LCM_COMPILE_ASSERT(sizeof(lcm_driver_list)/sizeof(struct LCM_DRIVER *) != 0);`
+#      → "declared as an array with a negative size"。本机本来就无屏可点亮，把这条断言去掉。
+PATCHES.append({
+    'kind': 'regex', 'path': 'drivers/misc/mediatek/lcm/mt65xx_lcm_list.c',
+    'pattern': r'LCM_COMPILE_ASSERT\(sizeof\(lcm_driver_list\)[^;]*!= 0\);',
+    'repl': '/* NEUTRALIZED: ODM panel driver missing from public tree -> empty lcm_driver_list */',
+    'count': 0,
+    'probe': 'NEUTRALIZED: ODM panel driver missing',
+})
+
 PATCHES.append({
     'kind': 'edit', 'path': 'drivers/misc/mediatek/flashlight/flashlight-core.c',
     'old': '#include <linux/string.h>\n',
