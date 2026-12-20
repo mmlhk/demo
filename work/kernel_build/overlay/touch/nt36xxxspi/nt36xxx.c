@@ -1232,11 +1232,11 @@ static int32_t nvt_parse_dt(struct device *dev)
 	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
 	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
 
-	/* K10 overlay: 本机 DT 给的是 `novatek,wgp-stylus`（空 bool），没有 `novatek,pen-support`。
-	 * 两者都认：有 wgp-stylus 也视为支持手写笔。 */
-	ts->pen_support = of_property_read_bool(np, "novatek,pen-support") ||
-			  of_property_read_bool(np, "novatek,wgp-stylus");
-	NVT_LOG("novatek,pen-support|wgp-stylus=%d\n", ts->pen_support);
+	/* K10 overlay（按逆向校正）：原厂驱动只认 `novatek,pen-support`；本机 DT 没有该属性
+	 * （只有 `novatek,wgp-stylus`），原厂因此**不创建 pen 设备**、固定读 66 字节上报。
+	 * 逆向依据：work/recon/re/REPORT.md 触摸章节。 */
+	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
+	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
 
 	ts->stylus_resol_double = of_property_read_bool(np, "novatek,stylus-resol-double");
 	NVT_LOG("novatek,stylus-resol-double=%d\n", ts->stylus_resol_double);
@@ -1641,6 +1641,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 				continue;
 			if ((input_x > ts->abs_x_max) || (input_y > ts->abs_y_max))
 				continue;
+			/* K10 overlay（按逆向校正）：原厂上报坐标是 180° 镜像，
+			 * X = 1200 - raw_x、Y = 2000 - raw_y（硬编码，见 work/recon/re/REPORT.md）。 */
+			input_x = (uint32_t)(ts->abs_x_max - input_x);
+			input_y = (uint32_t)(ts->abs_y_max - input_y);
 			input_w = (uint32_t)(point_data[position + 4]);
 			if (input_w == 0)
 				input_w = 1;
@@ -2195,7 +2199,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		NVT_LOG("int_trigger_type=%d\n", ts->int_trigger_type);
 		ts->irq_enabled = true;
 		ret = request_threaded_irq(client->irq, NULL, nvt_ts_work_func,
-				ts->int_trigger_type | IRQF_ONESHOT, NVT_SPI_NAME, ts);
+				ts->int_trigger_type | IRQF_ONESHOT, "NVT-int", ts);
 		if (ret != 0) {
 			NVT_ERR("request irq failed. ret=%d\n", ret);
 			goto err_int_request_failed;

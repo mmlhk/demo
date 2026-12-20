@@ -1,6 +1,6 @@
-diff -ruN a/nt36xxxspi/Kconfig b/nt36xxxspi/Kconfig
---- a/nt36xxxspi/Kconfig	2026-12-20 01:48:27.530033247 +0800
-+++ b/nt36xxxspi/Kconfig	2026-12-20 01:48:41.741173555 +0800
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/Kconfig work/kernel_build/overlay/touch/nt36xxxspi/Kconfig
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/Kconfig	2026-12-20 01:40:08.078266144 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/Kconfig	2026-12-20 01:48:41.741173555 +0800
 @@ -1,11 +1,17 @@
  #
 -# Novatek NT36xxx SPI touchscreen driver configuration
@@ -25,9 +25,9 @@ diff -ruN a/nt36xxxspi/Kconfig b/nt36xxxspi/Kconfig
 +	  to your system by SPI bus (host-download firmware update).
  
  	  If unsure, say N.
-diff -ruN a/nt36xxxspi/Makefile b/nt36xxxspi/Makefile
---- a/nt36xxxspi/Makefile	2026-12-20 01:48:27.530096353 +0800
-+++ b/nt36xxxspi/Makefile	2026-12-20 01:48:41.781396690 +0800
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/Makefile work/kernel_build/overlay/touch/nt36xxxspi/Makefile
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/Makefile	2026-12-20 01:40:08.113749481 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/Makefile	2026-12-20 01:48:41.781396690 +0800
 @@ -1,9 +1,6 @@
  #
 -# Makefile for the Novatek NT36xxx touchscreen driver.
@@ -42,9 +42,9 @@ diff -ruN a/nt36xxxspi/Makefile b/nt36xxxspi/Makefile
 +# 内建（bool 符号 + obj-$(...)），不是模块。
 +obj-$(CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI) += nt36xxx.o nt36xxx_fw_update.o \
 +	nt36xxx_ext_proc.o nt36xxx_mp_ctrlram.o nt36xxx_ext_sysfs.o
-diff -ruN a/nt36xxxspi/nt36xxx.c b/nt36xxxspi/nt36xxx.c
---- a/nt36xxxspi/nt36xxx.c	2026-12-20 01:48:27.530149644 +0800
-+++ b/nt36xxxspi/nt36xxx.c	2026-12-20 01:49:14.513136916 +0800
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx.c work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx.c
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx.c	2026-12-20 01:40:08.128876653 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx.c	2026-12-20 12:57:25.114980911 +0800
 @@ -739,11 +739,18 @@
  	NVT_LOG("fw_ver=0x%02X, fw_type=0x%02X, PID=0x%04X\n", ts->fw_ver, buf[14], ts->nvt_pid);
  
@@ -120,23 +120,39 @@ diff -ruN a/nt36xxxspi/nt36xxx.c b/nt36xxxspi/nt36xxx.c
    Create Device Node (Proc Entry)
  *******************************************************/
  #if NVT_TOUCH_PROC
-@@ -1177,8 +1232,11 @@
+@@ -1177,6 +1232,9 @@
  	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
  	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
  
--	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
--	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
-+	/* K10 overlay: 本机 DT 给的是 `novatek,wgp-stylus`（空 bool），没有 `novatek,pen-support`。
-+	 * 两者都认：有 wgp-stylus 也视为支持手写笔。 */
-+	ts->pen_support = of_property_read_bool(np, "novatek,pen-support") ||
-+			  of_property_read_bool(np, "novatek,wgp-stylus");
-+	NVT_LOG("novatek,pen-support|wgp-stylus=%d\n", ts->pen_support);
++	/* K10 overlay（按逆向校正）：原厂驱动只认 `novatek,pen-support`；本机 DT 没有该属性
++	 * （只有 `novatek,wgp-stylus`），原厂因此**不创建 pen 设备**、固定读 66 字节上报。
++	 * 逆向依据：work/recon/re/REPORT.md 触摸章节。 */
+ 	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
+ 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
  
- 	ts->stylus_resol_double = of_property_read_bool(np, "novatek,stylus-resol-double");
- 	NVT_LOG("novatek,stylus-resol-double=%d\n", ts->stylus_resol_double);
-diff -ruN a/nt36xxxspi/nt36xxx.h b/nt36xxxspi/nt36xxx.h
---- a/nt36xxxspi/nt36xxx.h	2026-12-20 01:48:27.530428570 +0800
-+++ b/nt36xxxspi/nt36xxx.h	2026-12-20 02:06:21.525677223 +0800
+@@ -1583,6 +1641,10 @@
+ 				continue;
+ 			if ((input_x > ts->abs_x_max) || (input_y > ts->abs_y_max))
+ 				continue;
++			/* K10 overlay（按逆向校正）：原厂上报坐标是 180° 镜像，
++			 * X = 1200 - raw_x、Y = 2000 - raw_y（硬编码，见 work/recon/re/REPORT.md）。 */
++			input_x = (uint32_t)(ts->abs_x_max - input_x);
++			input_y = (uint32_t)(ts->abs_y_max - input_y);
+ 			input_w = (uint32_t)(point_data[position + 4]);
+ 			if (input_w == 0)
+ 				input_w = 1;
+@@ -2137,7 +2199,7 @@
+ 		NVT_LOG("int_trigger_type=%d\n", ts->int_trigger_type);
+ 		ts->irq_enabled = true;
+ 		ret = request_threaded_irq(client->irq, NULL, nvt_ts_work_func,
+-				ts->int_trigger_type | IRQF_ONESHOT, NVT_SPI_NAME, ts);
++				ts->int_trigger_type | IRQF_ONESHOT, "NVT-int", ts);
+ 		if (ret != 0) {
+ 			NVT_ERR("request irq failed. ret=%d\n", ret);
+ 			goto err_int_request_failed;
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx.h work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx.h
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx.h	2026-12-20 01:40:08.188101794 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx.h	2026-12-20 02:06:21.525677223 +0800
 @@ -92,12 +92,25 @@
  //-OAK1911,shenwenbin.wt,ADD,20211228,add penraw node for customer
  #define NVT_TOUCH_MP 1
@@ -175,9 +191,9 @@ diff -ruN a/nt36xxxspi/nt36xxx.h b/nt36xxxspi/nt36xxx.h
  int32_t nvt_write_addr(uint32_t addr, uint8_t data);
  #if NVT_TOUCH_ESD_PROTECT
  extern void nvt_esd_check_enable(uint8_t enable);
-diff -ruN a/nt36xxxspi/nt36xxx_mp_ctrlram.c b/nt36xxxspi/nt36xxx_mp_ctrlram.c
---- a/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:48:27.530532457 +0800
-+++ b/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:51:34.692504274 +0800
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx_mp_ctrlram.c work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx_mp_ctrlram.c
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:40:08.213002873 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/nt36xxx_mp_ctrlram.c	2026-12-20 01:51:34.692504274 +0800
 @@ -19,6 +19,7 @@
  #include <linux/proc_fs.h>
  #include <linux/seq_file.h>
@@ -306,3 +322,17 @@ diff -ruN a/nt36xxxspi/nt36xxx_mp_ctrlram.c b/nt36xxxspi/nt36xxx_mp_ctrlram.c
  		NVT_ERR("Not found compatible node %s!\n", node_compatible);
  		return -1;
  	}
+diff -ruN /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/.VERIFY.txt work/kernel_build/overlay/touch/nt36xxxspi/.VERIFY.txt
+--- /vol1/@appdata/deepseek.harness/home/k10/work/recon/sources_touch/JulianDroske/linux_kernel_lenovo_tbj606f__dev__drivers/input/touchscreen/nt36xxxspi/.VERIFY.txt	2026-12-20 01:40:08.225733462 +0800
++++ work/kernel_build/overlay/touch/nt36xxxspi/.VERIFY.txt	1970-01-01 08:00:00.000000000 +0800
+@@ -1,10 +0,0 @@
+-98cb0a77fbebf75411a183e9a91051081ff9f57ea8155d1d43ba63c5121c86e0  Kconfig  OK
+-5384b6c441bcc3c33cc0dee21462ddbb9beaec8198093894f4c89e49a746b2fd  Makefile  OK
+-2c214e0a10269fbf28b12ecf63db4851bc356993b93131dec4b0df9037b13722  nt36xxx.c  OK
+-3ea28f2c4c75674258613f3b2663639e0d242eec0a939000563252e3a65cda5e  nt36xxx_ext_proc.c  OK
+-dfccb935cddd085c288523099b7665e1b8064f77bf85e279901be69aeb0fff9b  nt36xxx_ext_sysfs.c  OK
+-32baf46e8dfb7d8637bfc950163821a9e306b128dff60c946ea45e87745ee3e1  nt36xxx_fw_update.c  OK
+-384383fad3d88bdd70c84caad47b0b8becb312ba01ccb9cfe1706c2fbbc00e3a  nt36xxx.h  OK
+-19c924529650ce0f0400f9d61caa56b24facae72475d6d863ab25a2df297dff7  nt36xxx_mem_map.h  OK
+-9c2562ae5c7415db3093c525fb9d2a46c13bbbd3a1594101c610f95a29df87a5  nt36xxx_mp_ctrlram.c  OK
+-ff5174110192c53a793485585ec5e22a891955e38fa29399c85272dd428dace1  nt36xxx_mp_ctrlram.h  OK

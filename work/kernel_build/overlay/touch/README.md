@@ -49,3 +49,18 @@ input name `NVTCapacitiveTouchScreen`、`phys=input/ts`、host-download 固件�
 workflow `.github/workflows/kernel-build-push.yml`：触发分支加上 `kernel-touch-overlay`，
 在 "Apply manual patches" 之后、"Build kernel" 之前执行 `apply_overlay.sh`；
 构建成功后新增 "Touch overlay evidence" 步骤，把 `config` / `System.map` 里的 `nvt_*` 证据写进 `touch_syms.txt` 并随 Release 发布。
+
+## 按逆向结果的二次校正（2026-12-20）
+
+依据 `work/recon/re/REPORT.md`（原厂 vmlinux 逆向）校正了 3 处，使行为与原厂一致：
+
+| 项 | 之前 | 现在 | 依据 |
+|---|---|---|---|
+| pen 设备 | `pen-support` **或** `wgp-stylus` 都算支持手写笔 | **只认** `novatek,pen-support`（本机没有 → 不建 pen、固定读 66 字节） | 原厂 DT 无 `pen-support`，上报固定 `0x42`=66 字节 |
+| 坐标 | 直接上报原始坐标 | **180° 镜像**：`X = abs_x_max - raw_x`、`Y = abs_y_max - raw_y`（1200/2000） | 原厂硬编码镜像 |
+| IRQ 名 | `NVT_SPI_NAME`（"NVT-ts"） | **`"NVT-int"`** | 原厂 `request_threaded_irq(..., "NVT-int", ts)` |
+
+已核对无需改动的项：`INT_TRIGGER_TYPE=IRQ_TYPE_EDGE_RISING`（原厂 RISING）、
+`TOUCH_FORCE_NUM=1000`（PRESSURE 0..1000）、`TOUCH_MAJOR 0..255`、`TOUCH_MAX_FINGER_NUM=10`、
+`TOUCH_DEFAULT_MAX_WIDTH/HEIGHT=1200/2000`、`NVT_TOUCH_SUPPORT_HW_RST=0`（原厂不读 reset-gpio，避免与面板 pinctrl 复位冲突）、
+`NVT_MP_FW_UPDATE=0`（本机无 MP 固件）、上报长度 `POINT_DATA_LEN(65)+1=66`。
